@@ -40,6 +40,11 @@
  * 11. The standby epoch ends (EXIT). Aura drops the allowance itself; the PEP forgets it sent one.
  * 12. Evaluate runs while the boot disk is stopped. See 6: counters only, written out later at
  *     PASSIVE_LEVEL by the PEP.
+ * 20. Hibernation. The image keeps every driver's kept generation, and the PEP's Down, Sent and
+ *     EpochActive, while Aura starts again from nothing. Aura's word carries a tag of its boot, so
+ *     a kept generation from before the image never equals one after it: cold. The PEP's stale
+ *     Sent or EpochActive only hold op 4 back (Aura has no epoch, refuses op 4 anyway) until the
+ *     display comes on and the epoch ends; the next epoch starts clean (4).
  *
  * The protocol, all at PASSIVE_LEVEL except the vote helpers:
  *  - The PEP creates \Callback\AppleSocSleepGate, registers on it, and notifies
@@ -87,7 +92,10 @@ enum apple_soc_sleep_role {
 #define APPLE_SOC_ROLE_ADT_NAMES                                                     \
     { "ans", "mtp", "aop", "smc", "sep", "dcp", "dcpext0", "dcpext1", "gfx-asc" }
 
-/* AURASTBY op 6 (SOC_GENERATION): bit 63 valid, the rest counts the SoC sleeps of this boot. */
+/*
+ * AURASTBY op 6 (SOC_GENERATION): bit 63 valid; the rest changes with every SoC sleep and with
+ * every boot (Aura tags the word with the boot, 20). Compare it for equality only.
+ */
 #define APPLE_SOC_SLEEP_GEN_VALID (1ull << 63)
 
 typedef struct apple_soc_sleep_gate APPLE_SOC_SLEEP_GATE;
