@@ -17,6 +17,7 @@
 #include "AppleAdtCore.h"
 #include "AppleCpuFreqCore.h"
 #include "AppleCpuFreqPepIoctl.h"
+#include "AppleSocSleepGateCore.h"
 #include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
 
 #define IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW 0x480008u
@@ -1262,6 +1263,176 @@ EnergySaverCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID C
     return STATUS_SUCCESS;
 }
 
+/*
+ * The SoC sleep gate (include/AppleSocSleepGate.h). Published only when Aura has the standby epoch
+ * (failure mode 9). The PEP never unloads, so the gate's address stays valid for the drivers.
+ */
+static APPLE_SOC_SLEEP_GATE gSocGate;
+static PCALLBACK_OBJECT gSocGateCallback = NULL;
+static PVOID gSocGateRegistration = NULL;
+static BOOLEAN gSocGatePublished = FALSE;
+static uint64_t gSocGateAdtPresent = 0;
+
+static uint64_t
+SocGateHvc(void *Context, uint64_t Op)
+{
+    UNREFERENCED_PARAMETER(Context);
+    return (uint64_t)AuraStandbyCtl((ULONGLONG)Op);
+}
+
+static void
+SocGateEvaluate(APPLE_SOC_SLEEP_GATE *Gate)
+{
+    AppleSocSleepGateEvaluateWith(Gate, SocGateHvc, NULL);
+}
+
+static void
+SocGateRevoke(APPLE_SOC_SLEEP_GATE *Gate)
+{
+    AppleSocSleepGateRevokeWith(Gate, SocGateHvc, NULL);
+}
+
+static uint64_t
+SocGateGeneration(APPLE_SOC_SLEEP_GATE *Gate)
+{
+    return AppleSocSleepGateGenerationWith(Gate, SocGateHvc, NULL);
+}
+
+static int
+SocGateAdtCallback(const char *const *Path, const uint32_t *PathLen, uint32_t Depth,
+                   const char *PropName, const uint8_t *PropVal, uint32_t PropSize,
+                   uint32_t PropRawSize, void *UserCtx)
+{
+    static const char *const names[APPLE_SOC_ROLE_COUNT] = APPLE_SOC_ROLE_ADT_NAMES;
+    uint64_t *present = (uint64_t *)UserCtx;
+    ULONG r;
+
+    UNREFERENCED_PARAMETER(PropName);
+    UNREFERENCED_PARAMETER(PropVal);
+    UNREFERENCED_PARAMETER(PropSize);
+    UNREFERENCED_PARAMETER(PropRawSize);
+    if (Depth != 2u || !AppleAdtStrEq(Path[1], PathLen[1], "arm-io"))
+        return 1;
+    for (r = 0; r < APPLE_SOC_ROLE_COUNT; r++) {
+        if (AppleAdtStrEq(Path[2], PathLen[2], names[r]))
+            *present |= APPLE_SOC_ROLE_BIT(r);
+    }
+    return 1;
+}
+
+/* Failure mode 3: the roles whose /arm-io node the live ADT has; 0 if it cannot be read. */
+static uint64_t
+SocGateAdtPresent(VOID)
+{
+    PHYSICAL_ADDRESS pa;
+    const uint8_t *adt;
+    uint32_t bytes;
+    uint64_t present = 0;
+#if defined(_M_ARM64)
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+#else
+    uint64_t adtPa = APPLE_ADT_AURA_EL2_PA;
+#endif
+
+    if (gProfile == NULL)
+        return 0;
+    bytes = AppleAdtMapBytesForChip(gProfile->ChipId);
+    pa.QuadPart = (LONGLONG)adtPa;
+    adt = (const uint8_t *)MmMapIoSpaceEx(pa, bytes, PAGE_READONLY);
+    if (adt == NULL)
+        return 0;
+    (VOID)AppleAdtWalkProps(adt, bytes, SocGateAdtCallback, &present);
+    MmUnmapIoSpace((PVOID)adt, bytes);
+    return present;
+}
+
+/* Any IRQL a driver notifies at; only fills in the gate's address. */
+static VOID
+SocGateCallback(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    UNREFERENCED_PARAMETER(Context);
+    if (Argument1 == APPLE_SOC_SLEEP_GATE_HELLO && Argument2 != NULL && gSocGatePublished)
+        *(APPLE_SOC_SLEEP_GATE **)Argument2 = &gSocGate;
+}
+
+/* PASSIVE_LEVEL, once, after Aura answered the standby capability. */
+static VOID
+SocGatePublish(VOID)
+{
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name;
+
+    gSocGateAdtPresent = SocGateAdtPresent();
+    AppleSocSleepGateInit(&gSocGate, gSocGateAdtPresent);
+    gSocGate.Evaluate = SocGateEvaluate;
+    gSocGate.Revoke = SocGateRevoke;
+    gSocGate.Generation = SocGateGeneration;
+    (VOID)SocGateGeneration(&gSocGate);
+
+    RtlInitUnicodeString(&name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&gSocGateCallback, &oa, TRUE, TRUE)))
+        return;
+    gSocGateRegistration = ExRegisterCallback(gSocGateCallback, SocGateCallback, NULL);
+    if (gSocGateRegistration == NULL)
+        return;
+    gSocGatePublished = TRUE;
+    ExNotifyCallback(gSocGateCallback, APPLE_SOC_SLEEP_GATE_ANNOUNCE, &gSocGate);
+}
+
+/* Failure mode 4: Aura accepted ENTER. PASSIVE_LEVEL. */
+static VOID
+SocGateEpochStart(VOID)
+{
+    if (!gSocGatePublished)
+        return;
+    AppleSocSleepGateEpochEnter(&gSocGate, SocGateHvc, NULL);
+    ExNotifyCallback(gSocGateCallback, APPLE_SOC_SLEEP_GATE_QUERY, &gSocGate);
+    gSocGate.Evaluate(&gSocGate);
+}
+
+/* Failure mode 11: after Aura's EXIT. */
+static VOID
+SocGateEpochEnd(VOID)
+{
+    if (gSocGatePublished)
+        AppleSocSleepGateEpochExit(&gSocGate);
+}
+
+static VOID
+SocGateTraceValue(PCWSTR Name, ULONG Value)
+{
+    UNICODE_STRING name;
+
+    RtlInitUnicodeString(&name, Name);
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &Value, sizeof(Value));
+}
+
+/* Failure mode 12: the counters go out here, at PASSIVE_LEVEL, never from Evaluate. */
+static VOID
+SocGateTrace(VOID)
+{
+    if (gLpmKey == NULL)
+        return;
+    SocGateTraceValue(L"SocGatePublished", gSocGatePublished ? 1u : 0u);
+    SocGateTraceValue(L"SocGateAdtRoles", (ULONG)gSocGateAdtPresent);
+    if (!gSocGatePublished)
+        return;
+    SocGateTraceValue(L"SocGateRequired", (ULONG)gSocGate.Required);
+    SocGateTraceValue(L"SocGateDown", (ULONG)APPLE_SOC_GATE_LOAD64(&gSocGate.Down));
+    SocGateTraceValue(L"SocGateEpoch", gSocGate.EpochActive);
+    SocGateTraceValue(L"SocGateGenerationValid", gSocGate.GenerationValid);
+    SocGateTraceValue(L"SocGateSent", gSocGate.Sent);
+    SocGateTraceValue(L"SocGateAllows", gSocGate.Allows);
+    SocGateTraceValue(L"SocGateRefusals", gSocGate.Refusals);
+    SocGateTraceValue(L"SocGateRevokes", gSocGate.Revokes);
+    SocGateTraceValue(L"SocGateDriverRevokes", gSocGate.DriverRevokes);
+    SocGateTraceValue(L"SocGateRechecks", gSocGate.Rechecks);
+    SocGateTraceValue(L"SocGateLastAllowRet", (ULONG)gSocGate.LastAllowRet);
+}
+
 static VOID
 StandbyTrace(VOID)
 {
@@ -1292,6 +1463,7 @@ StandbyTrace(VOID)
         RtlInitUnicodeString(&name, L"StandbyHvEntries");
         (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
     }
+    SocGateTrace();
 }
 
 /* PASSIVE_LEVEL; called once at registration with the current state, then on every change. */
@@ -1309,6 +1481,10 @@ ConsoleDisplayCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOI
         ULONGLONG r = AuraStandbyCtl(off ? HV_STANDBY_CTL_ENTER : HV_STANDBY_CTL_EXIT);
         InterlockedExchange(&gStandbyLastRet, (LONG)r);
         InterlockedIncrement(&gStandbyCalls);
+        if (off && r == 1ULL)
+            SocGateEpochStart();
+        else if (!off)
+            SocGateEpochEnd();
     }
     StandbyTrace();
     return STATUS_SUCCESS;
@@ -1334,6 +1510,7 @@ RegisterStandbyWake(PDEVICE_OBJECT DevObj, ULONGLONG Caps)
     if (gStandbyWakeSupported) {
         /* A previous instance may have left the epoch on; start from "display on". */
         (VOID)AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
+        SocGatePublish();
         (VOID)PoRegisterPowerSettingCallback(DevObj, &kConsoleDisplayState,
                                              ConsoleDisplayCallback, NULL, &gDisplayStateHandle);
     }
