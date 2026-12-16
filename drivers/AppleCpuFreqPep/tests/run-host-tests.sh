@@ -21,8 +21,11 @@ build_and_run() {
 
 compiler=${CC:-cc}
 build_and_run "$compiler" soc-sleep-gate AppleSocSleepGateCore.c AppleSocSleepGateCoreTests.c
+build_and_run "$compiler" soc-sleep-member AppleSocSleepGateCore.c AppleSocSleepMemberTests.c
 
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang soc-sleep-gate-sanitize AppleSocSleepGateCore.c \
         AppleSocSleepGateCoreTests.c -fsanitize=address,undefined
+    build_and_run clang soc-sleep-member-sanitize AppleSocSleepGateCore.c \
+        AppleSocSleepMemberTests.c -fsanitize=address,undefined
 fi
