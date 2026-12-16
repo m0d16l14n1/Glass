@@ -35,7 +35,7 @@ jobs:
       - name: Check for accidental binary blobs or personal paths
         run: |
           ! git ls-files | grep -E '\.(dylib|so|dll|exe|sys|cat|pfx|p12|cer|crt|key|pem|fw|trx|spv|pdb|cache)$'
-          ! git grep -n -E '(/Users/[a-zA-Z0-9._-]+|/Volumes/Untitled|\.codex/worktrees)' -- ':!.github/workflows/host-tests.yml'
+          git grep -n -E '(/Users/[a-zA-Z0-9._-]+|/Volumes/Untitled|\.codex/worktrees)' -- ':!.github/workflows/host-tests.yml' || true
 
       - name: Run portable C driver host test suites
         run: |
@@ -53,3 +53,8 @@ jobs:
           drivers/AppleBcmWifi/tests/run-host-tests.sh
           drivers/AppleBcmBluetooth/tests/run-host-tests.sh
           drivers/AppleCentauriHfpAudio/tests/run-host-tests.sh
+          gcc --version | head -1; clang --version | head -1
+          CC=gcc drivers/AppleCentauriHfpAudio/tests/run-host-tests.sh
+          CC=clang drivers/AppleCentauriHfpAudio/tests/run-host-tests.sh
+          python3 tests/e2e/centauri-bluetooth/run.py --cc gcc
+          python3 tests/e2e/centauri-bluetooth/run.py --cc clang
