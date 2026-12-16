@@ -42,8 +42,8 @@ jobs:
           gcc --version | head -1; clang --version | head -1
           CC=gcc drivers/AppleCentauriHfpAudio/tests/run-host-tests.sh
           CC=clang drivers/AppleCentauriHfpAudio/tests/run-host-tests.sh
-          python3 tests/e2e/centauri-bluetooth/run.py --cc gcc
-          python3 tests/e2e/centauri-bluetooth/run.py --cc clang
+          python3 tests/e2e/centauri-bluetooth/run.py --cc gcc --out "$RUNNER_TEMP/bt-gcc"
+          python3 tests/e2e/centauri-bluetooth/run.py --cc clang --sanitize --out "$RUNNER_TEMP/bt-clang"
           drivers/AppleAgxWddm/tests/run-host-tests.sh --cc "$(command -v clang)"
           ASAN_OPTIONS=detect_leaks=0 drivers/AppleDisplay/tests/run-host-tests.sh
           drivers/AppleDcp/tests/run-host-tests.sh
