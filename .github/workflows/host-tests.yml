@@ -39,6 +39,11 @@ jobs:
 
       - name: Run portable C driver host test suites
         run: |
+          gcc --version | head -1; clang --version | head -1
+          CC=gcc drivers/AppleCentauriHfpAudio/tests/run-host-tests.sh
+          CC=clang drivers/AppleCentauriHfpAudio/tests/run-host-tests.sh
+          python3 tests/e2e/centauri-bluetooth/run.py --cc gcc
+          python3 tests/e2e/centauri-bluetooth/run.py --cc clang
           drivers/AppleAgxWddm/tests/run-host-tests.sh --cc "$(command -v clang)"
           ASAN_OPTIONS=detect_leaks=0 drivers/AppleDisplay/tests/run-host-tests.sh
           drivers/AppleDcp/tests/run-host-tests.sh
@@ -53,8 +58,3 @@ jobs:
           drivers/AppleBcmWifi/tests/run-host-tests.sh
           drivers/AppleBcmBluetooth/tests/run-host-tests.sh
           drivers/AppleCentauriHfpAudio/tests/run-host-tests.sh
-          gcc --version | head -1; clang --version | head -1
-          CC=gcc drivers/AppleCentauriHfpAudio/tests/run-host-tests.sh
-          CC=clang drivers/AppleCentauriHfpAudio/tests/run-host-tests.sh
-          python3 tests/e2e/centauri-bluetooth/run.py --cc gcc
-          python3 tests/e2e/centauri-bluetooth/run.py --cc clang
