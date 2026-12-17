@@ -1942,7 +1942,8 @@ static VOID
 AppleSmcGpioThermalPollOnce(
     PAPPLE_SMCGPIO_CONTEXT Context,
     BOOLEAN *HotOut,
-    BOOLEAN *EmergencyShutdownOut
+    BOOLEAN *EmergencyShutdownOut,
+    struct ntasi_smc_thermal_poll *PollOut
     )
 {
     /*
@@ -1974,6 +1975,7 @@ AppleSmcGpioThermalPollOnce(
 
     *HotOut = FALSE;
     *EmergencyShutdownOut = FALSE;
+    RtlZeroMemory(PollOut, sizeof(*PollOut)); /* T1: a poll that did not run is not cool */
 
     AppleSmcGpioLock();
     if (AppleSmcGpioDiagContext != Context || !Context->Hw.SessionUp) {
@@ -2134,7 +2136,30 @@ AppleSmcGpioThermalPollOnce(
     }
 
     AppleSmcGpioPublishThermalRegistryLocked(Context, stateChanged);
+    PollOut->read_ok = gotTemp != FALSE;
+    PollOut->hot = *HotOut != FALSE;
+    PollOut->hotspot_decic = (int32_t)peakDeciC; /* the emergency keys count too */
+    PollOut->critical_streak = Context->ThermalCriticalStreak;
+    PollOut->fan_manual = Context->ThermalCurveActive ||
+                          (Context->FanUserManualMask | Context->FanKernelManualMask) != 0u;
+    PollOut->epoch = AppleSmcGpioGateSeen != NULL && AppleSmcGpioGateSeen->EpochActive != 0u;
+    PollOut->role_up = AppleSmcGpioWake.registered && !AppleSmcGpioWake.stuck;
     AppleSmcGpioUnlock();
+}
+
+/* DISPATCH_LEVEL: wake the watchdog for its poll. */
+static EXT_CALLBACK AppleSmcGpioThermalTimerFired;
+
+static VOID
+AppleSmcGpioThermalTimerFired(
+    PEX_TIMER Timer,
+    PVOID Context
+    )
+{
+    PAPPLE_SMCGPIO_CONTEXT context = (PAPPLE_SMCGPIO_CONTEXT)Context;
+
+    UNREFERENCED_PARAMETER(Timer);
+    (VOID)KeSetEvent(&context->ThermalPollEvent, IO_NO_INCREMENT, FALSE);
 }
 
 static VOID
@@ -2143,25 +2168,49 @@ AppleSmcGpioThermalThreadRoutine(
     )
 {
     PAPPLE_SMCGPIO_CONTEXT context = (PAPPLE_SMCGPIO_CONTEXT)StartContext;
+    /* T8: no timer, no tolerance.  Never with EX_TIMER_HIGH_RESOLUTION. */
+    PEX_TIMER timer = ExAllocateTimer(AppleSmcGpioThermalTimerFired, context, EX_TIMER_NO_WAKE);
 
     for (;;) {
         BOOLEAN hot = FALSE;
         BOOLEAN emergencyShutdown = FALSE;
+        struct ntasi_smc_thermal_poll poll;
+        struct ntasi_smc_thermal_cadence cadence;
         LARGE_INTEGER timeout;
         NTSTATUS waitStatus;
 
-        AppleSmcGpioThermalPollOnce(context, &hot, &emergencyShutdown);
+        AppleSmcGpioThermalPollOnce(context, &hot, &emergencyShutdown, &poll);
         if (emergencyShutdown) {
             SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
                         "CRITICAL OVERHEAT (>= 110 C x3): initiating immediate power-off\n");
             (VOID)NtShutdownSystem(AppleSmcShutdownPowerOff);
         }
-        timeout.QuadPart = hot ? -10000000LL : -20000000LL; /* 1 s when >= 80 C, else 2 s */
-        waitStatus = KeWaitForSingleObject(&context->ThermalStopEvent, Executive, KernelMode,
-                                           FALSE, &timeout);
-        if (waitStatus == STATUS_SUCCESS)
+        /* 1 s when hot, else 2 s; T4: the due time never moves. */
+        cadence = ntasi_smc_thermal_cadence(&poll);
+        timeout.QuadPart = -(LONGLONG)cadence.due_ms * 10000LL;
+        if (timer != NULL && cadence.no_wake_ms != 0u) {
+            PVOID objects[2] = { &context->ThermalStopEvent, &context->ThermalPollEvent };
+            EXT_SET_PARAMETERS parameters;
+
+            ExInitializeSetTimerParameters(&parameters);
+            parameters.NoWakeTolerance = (LONGLONG)cadence.no_wake_ms * 10000LL;
+            KeClearEvent(&context->ThermalPollEvent); /* a callback that beat the cancel */
+            (VOID)ExSetTimer(timer, timeout.QuadPart, 0, &parameters);
+            /* T5: the backstop, an ordinary timeout past the tolerance. */
+            timeout.QuadPart = -((LONGLONG)cadence.due_ms + (LONGLONG)cadence.no_wake_ms +
+                                 1000LL) * 10000LL;
+            waitStatus = KeWaitForMultipleObjects(RTL_NUMBER_OF(objects), objects, WaitAny,
+                                                  Executive, KernelMode, FALSE, &timeout, NULL);
+            (VOID)ExCancelTimer(timer, NULL);
+        } else {
+            waitStatus = KeWaitForSingleObject(&context->ThermalStopEvent, Executive, KernelMode,
+                                               FALSE, &timeout);
+        }
+        if (waitStatus == STATUS_WAIT_0) /* T7 */
             break;
     }
+    if (timer != NULL)
+        (VOID)ExDeleteTimer(timer, TRUE, TRUE, NULL); /* T7: waits out a running callback */
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -2176,6 +2225,7 @@ AppleSmcGpioStartThermalWatchdog(
     if (Context == NULL || Context->ThermalThreadStarted)
         return;
     KeInitializeEvent(&Context->ThermalStopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Context->ThermalPollEvent, SynchronizationEvent, FALSE);
     status = PsCreateSystemThread(&threadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL,
                                   AppleSmcGpioThermalThreadRoutine, Context);
     if (!NT_SUCCESS(status)) {

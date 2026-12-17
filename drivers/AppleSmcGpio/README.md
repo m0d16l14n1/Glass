@@ -51,8 +51,18 @@ The driver key's `AppleSmcGpioWake*` DWORDs show the last op 7 word, the
 op 7 and restart counts, and the wake state. They are rewritten when one of
 them changes.
 
-The thermal watchdog polls every 2 s, so with it running the SoC wakes at
-least that often.
+The thermal watchdog polls every 2 s (1 s when hot). Aura refuses a SoC
+sleep while a timer is due in under 10 s, so in standby the poll's timer
+is a no-wake one when everything is cool: the last read worked, nothing is
+hot, the hotspot is under the fan's start line, no critical streak, the
+driver moves no fan, a standby epoch is open and the SMC role can vote.
+Windows documents the tolerance (28 s) as applying only while the
+processor is in a low-power state, so an awake system should still poll
+every 2 s; that is expected, not measured. A plain timeout at 31 s bounds
+it either way, and heat from the GPU, display or charging while the
+processors idle is covered only by that bound. Anything else, or a timer that cannot be allocated, keeps the 2 s
+cadence. The decision is `ntasi_smc_thermal_cadence` (T1 to T8 in
+`AppleSmcGpioCore.h`), host-tested; the timer wiring is not.
 
 ## Interfaces and diagnostics
 
