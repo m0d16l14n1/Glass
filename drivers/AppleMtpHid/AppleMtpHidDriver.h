@@ -199,6 +199,9 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
      * second INIT batch means it lost power and booted again. */
     volatile LONG PowerLossPossible;
     ULONG PowerLossCount;
+    /* Copy of the preboot handoff kept so ReleaseHardware can refresh TxSeq
+     * and Ready flags into a volatile registry record for same-boot reload. */
+    struct _APPLE_MTP_PREBOOT_HANDOFF *CachedHandoff;
     ULONG InterruptCount;
     ULONG PacketCount;
     ULONG FramingErrors;

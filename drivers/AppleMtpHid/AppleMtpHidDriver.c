@@ -4415,6 +4415,11 @@ Exit:
     return status;
 }
 
+static void
+AppleMtpSaveWarmHandoff(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    );
+
 NTSTATUS
 AppleMtpEvtReleaseHardware(
     WDFDEVICE Device,
@@ -4435,6 +4440,11 @@ AppleMtpEvtReleaseHardware(
     if (context->KblWorkItem != NULL)
         WdfWorkItemFlush(context->KblWorkItem);
     AppleMtpCloseKblTarget(context);
+    AppleMtpSaveWarmHandoff(context);
+    if (context->CachedHandoff != NULL) {
+        ExFreePoolWithTag(context->CachedHandoff, APPLE_MTP_HID_POOL_TAG);
+        context->CachedHandoff = NULL;
+    }
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
         PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[index];
 
@@ -4505,6 +4515,116 @@ AppleMtpEvtReleaseHardware(
 }
 
 static void
+AppleMtpWriteWarmHandoffRecord(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    const APPLE_MTP_PREBOOT_HANDOFF *Handoff
+    )
+{
+    WDFKEY paramsKey = NULL;
+    WDFKEY warmKey = NULL;
+    UNICODE_STRING subkeyName;
+    UNICODE_STRING valueName;
+
+    if (Context == NULL || Handoff == NULL || Context->Device == NULL)
+        return;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(Context->Device), KEY_READ | KEY_WRITE,
+            WDF_NO_OBJECT_ATTRIBUTES, &paramsKey)))
+        return;
+    RtlInitUnicodeString(&subkeyName, L"WarmHandoff");
+    if (NT_SUCCESS(WdfRegistryCreateKey(
+            paramsKey, &subkeyName, KEY_WRITE, REG_OPTION_VOLATILE, NULL,
+            WDF_NO_OBJECT_ATTRIBUTES, &warmKey))) {
+        RtlInitUnicodeString(&valueName, L"Record");
+        (void)WdfRegistryAssignValue(
+            warmKey, &valueName, REG_BINARY,
+            (ULONG)sizeof(*Handoff), (PVOID)Handoff);
+        WdfRegistryClose(warmKey);
+    }
+    WdfRegistryClose(paramsKey);
+}
+
+static BOOLEAN
+AppleMtpLoadWarmHandoffRecord(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    APPLE_MTP_PREBOOT_HANDOFF *Handoff
+    )
+{
+    WDFKEY paramsKey = NULL;
+    WDFKEY warmKey = NULL;
+    UNICODE_STRING subkeyName;
+    UNICODE_STRING valueName;
+    ULONG length = 0U;
+    ULONG type = 0U;
+    BOOLEAN ok = FALSE;
+
+    if (Context == NULL || Handoff == NULL || Context->Device == NULL)
+        return FALSE;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(Context->Device), KEY_READ,
+            WDF_NO_OBJECT_ATTRIBUTES, &paramsKey)))
+        return FALSE;
+    RtlInitUnicodeString(&subkeyName, L"WarmHandoff");
+    if (NT_SUCCESS(WdfRegistryOpenKey(
+            paramsKey, &subkeyName, KEY_READ,
+            WDF_NO_OBJECT_ATTRIBUTES, &warmKey))) {
+        RtlInitUnicodeString(&valueName, L"Record");
+        if (NT_SUCCESS(WdfRegistryQueryValue(
+                warmKey, &valueName, (ULONG)sizeof(*Handoff),
+                Handoff, &length, &type)) &&
+            type == REG_BINARY &&
+            length == (ULONG)sizeof(*Handoff) &&
+            AppleMtpPrebootHandoffValidate(Handoff)) {
+            ok = TRUE;
+        }
+        WdfRegistryClose(warmKey);
+    }
+    WdfRegistryClose(paramsKey);
+    return ok;
+}
+
+static void
+AppleMtpSaveWarmHandoff(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    APPLE_MTP_PREBOOT_HANDOFF *cached;
+    KIRQL oldIrql;
+    uint32_t flags = 0U;
+    ULONG index;
+
+    if (Context == NULL ||
+        Context->TransportKind != AppleMtpTransportScmRtkit ||
+        Context->CachedHandoff == NULL ||
+        InterlockedCompareExchange(&Context->PowerLossPossible, 0, 0) != 0) {
+        return;
+    }
+
+    cached = Context->CachedHandoff;
+    if (InterlockedCompareExchange(&Context->StmReady, 0, 0) != 0)
+        flags |= APPLE_MTP_PREBOOT_FLAG_STM_READY;
+    for (index = 0U; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        PAPPLE_MTP_ENDPOINT endpoint = &Context->Endpoints[index];
+
+        if (!endpoint->Present || !endpoint->DescriptorComplete ||
+            !endpoint->Ready)
+            continue;
+        if (endpoint->Kind == AppleMtpHidControl)
+            flags |= APPLE_MTP_PREBOOT_FLAG_STM_READY;
+        else if (endpoint->Kind == AppleMtpHidKeyboard)
+            flags |= APPLE_MTP_PREBOOT_FLAG_KB_READY;
+        else if (endpoint->Kind == AppleMtpHidMultiTouch)
+            flags |= APPLE_MTP_PREBOOT_FLAG_MT_READY;
+    }
+    KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
+    RtlCopyMemory(cached->TxSeq, Context->TxSequence, sizeof(cached->TxSeq));
+    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+    cached->Flags = flags;
+    cached->Crc32 = AppleMtpPrebootHandoffComputeCrc32(cached);
+    AppleMtpWriteWarmHandoffRecord(Context, cached);
+}
+
+static void
 AppleMtpApplyPrebootHandoff(
     PAPPLE_MTP_DEVICE_CONTEXT Context,
     WDF_POWER_DEVICE_STATE PreviousState
@@ -4514,6 +4634,7 @@ AppleMtpApplyPrebootHandoff(
     PUCHAR stagingHandoff;
     KIRQL oldIrql;
     ULONG index;
+    BOOLEAN fromWarmReload = FALSE;
 
     if (Context->FirmwareStaging.Base == NULL ||
         Context->FirmwareStaging.Length <
@@ -4533,14 +4654,31 @@ AppleMtpApplyPrebootHandoff(
         (volatile UCHAR *)stagingHandoff, (PUCHAR)handoff,
         (ULONG)sizeof(*handoff));
 
-    if (!AppleMtpPrebootHandoffValidate(handoff)) {
+    if (AppleMtpPrebootHandoffValidate(handoff)) {
+        /* Consume once so a warm driver restart never replays stale preboot data. */
+        WRITE_REGISTER_ULONG((volatile ULONG *)stagingHandoff, 0U);
+        KeMemoryBarrier();
+    } else if (PreviousState == WdfPowerDeviceD3Final &&
+               InterlockedCompareExchange(&Context->PowerLossPossible, 0, 0) == 0 &&
+               AppleMtpLoadWarmHandoffRecord(Context, handoff)) {
+        /* Same-boot driver reload: the firmware is already running and will not
+         * resend its one-shot 0xF0 INIT stream, so replay the volatile record
+         * saved by ReleaseHardware with the live TxSeq and Ready flags. */
+        fromWarmReload = TRUE;
+    } else {
         ExFreePoolWithTag(handoff, APPLE_MTP_HID_POOL_TAG);
         return;
     }
 
-    /* Consume once so a warm driver restart never replays stale preboot data. */
-    WRITE_REGISTER_ULONG((volatile ULONG *)stagingHandoff, 0U);
-    KeMemoryBarrier();
+    if (Context->CachedHandoff == NULL) {
+        Context->CachedHandoff = (APPLE_MTP_PREBOOT_HANDOFF *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(*handoff), APPLE_MTP_HID_POOL_TAG);
+    }
+    if (Context->CachedHandoff != NULL) {
+        RtlCopyMemory(Context->CachedHandoff, handoff, sizeof(*handoff));
+        if (!fromWarmReload)
+            AppleMtpWriteWarmHandoffRecord(Context, Context->CachedHandoff);
+    }
 
     InterlockedExchange(&Context->PrebootReplaying, 1);
     WdfWorkItemFlush(Context->EndpointWorkItem);
@@ -4591,7 +4729,8 @@ AppleMtpApplyPrebootHandoff(
 
     InterlockedExchange(&Context->PrebootReplaying, 0);
     MTP_LOG(DPFLTR_INFO_LEVEL,
-            "applied UEFI preboot handoff flags=0x%lx initBytes=%lu\n",
+            "applied %s handoff flags=0x%lx initBytes=%lu\n",
+            fromWarmReload ? "warm-reload" : "UEFI preboot",
             handoff->Flags, handoff->InitStreamLen);
     ExFreePoolWithTag(handoff, APPLE_MTP_HID_POOL_TAG);
 }
