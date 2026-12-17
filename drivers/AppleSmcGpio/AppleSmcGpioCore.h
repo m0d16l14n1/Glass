@@ -361,7 +361,7 @@ uint32_t ntasi_smc_fan_slew_rpm(uint32_t current_rpm,
  *  W4. A sleep happened: the driver does not know of it until its next look.  Every lock hold
  *      starts with the gate's member check, which reads the SoC generation; a change means a
  *      sleep, and the driver reads the op 7 word again (registering the same buffer) before any
- *      command.
+ *      command.  A cold look while the session is down is kept until a hold has one.
  *  W5. The word is latched, never acknowledged: read again it says the same thing.  The driver
  *      acts on it only when its sleep count (wakes) differs from the one it last handled, and
  *      keeps that count in a driver static, which a session restart does not clear.  Equality,
@@ -397,6 +397,11 @@ uint32_t ntasi_smc_fan_slew_rpm(uint32_t current_rpm,
  * W14. The restart's boot fails: the session stays down, and the driver registers 0 so Aura holds
  *      no dead session's buffer; no vote.  The restart is not tried again for that sleep, nothing
  *      owed is sent without a session, and the next boot registers as fresh.
+ * W15. The session boots again inside a hold, after that hold's sync (ensure-session after a
+ *      crash): the registration describes the old buffer.  No vote while a registration is owed;
+ *      the release registers first.
+ * W16. The driver's release decides in one place, so every path that boots (start, ensure-session,
+ *      the restart) ends the same way: register if owed, then vote only if may_vote says so.
  *
  * Pure state, no locking: the driver calls everything below under its SMC lock.
  */
@@ -460,7 +465,7 @@ enum ntasi_smc_wake_action ntasi_smc_wake_next(const struct ntasi_smc_wake *w);
  * @ok says (it is recorded before it is tried, W6). */
 void ntasi_smc_wake_done(struct ntasi_smc_wake *w, enum ntasi_smc_wake_action action, bool ok);
 
-/* W1, W2, W3, W9, W10: may the SMC role say "down" now. */
+/* W1, W2, W3, W9, W10, W15: may the SMC role say "down" now. */
 bool ntasi_smc_wake_may_vote(const struct ntasi_smc_wake *w, bool session_up, bool answer_owed);
 
 /* W3, W13: the driver booted its session (start, ensure-session): register it at the next hold. */
@@ -491,5 +496,12 @@ struct ntasi_smc_wake_ops {
  */
 void ntasi_smc_wake_sync(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops, void *ctx,
                          bool cold);
+
+/*
+ * W15, W16: last in every hold of the driver's SMC lock: registers if that is owed, then says
+ * whether the role may vote "down".
+ */
+bool ntasi_smc_wake_release(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops, void *ctx,
+                            bool session_up, bool answer_owed);
 
 #endif

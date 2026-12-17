@@ -531,8 +531,8 @@ bool ntasi_smc_wake_may_vote(const struct ntasi_smc_wake *w, bool session_up, bo
 {
     if (!w)
         return false;
-    /* W1, W2, W3, W9, W10 */
-    return w->registered && session_up && !answer_owed && !w->stuck && !w->restart &&
+    /* W1, W2, W3, W9, W10, W15 */
+    return w->registered && !w->ask && session_up && !answer_owed && !w->stuck && !w->restart &&
            !w->next_id_owed && !w->waka && !w->pmvc;
 }
 
@@ -571,7 +571,9 @@ void ntasi_smc_wake_sync(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_o
 
     if (!w || !ops)
         return;
-    if (cold || w->ask)
+    if (cold)
+        w->ask = true; /* W4: kept while the session is down */
+    if (w->ask)
         ntasi_smc_wake_register(w, ops, ctx);
 
     while ((action = ntasi_smc_wake_next(w)) != NTASI_SMC_WAKE_NONE) {
@@ -610,4 +612,14 @@ void ntasi_smc_wake_sync(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_o
             return;
         }
     }
+}
+
+bool ntasi_smc_wake_release(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops, void *ctx,
+                            bool session_up, bool answer_owed)
+{
+    if (!w || !ops)
+        return false;
+    if (w->ask)
+        ntasi_smc_wake_sync(w, ops, ctx, false); /* W15 */
+    return ntasi_smc_wake_may_vote(w, session_up, answer_owed); /* W16 */
 }

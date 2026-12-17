@@ -868,6 +868,56 @@ static void test_sync_failures(void)
     check(!ntasi_smc_wake_may_vote(&w, true, false), "W9 stuck never votes");
 }
 
+static void test_sync_release(void)
+{
+    struct ntasi_smc_wake w;
+    struct fake_driver d;
+
+    /* W16: nothing owed: the release decides without a call. */
+    ntasi_smc_wake_init(&w);
+    fake_reset(&d, 0x30de70000u);
+    fake_words(&d, wake_word(0, 0, 0), wake_word(0, 0, 0));
+    ntasi_smc_wake_booted(&w);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    check(d.n == 1 && ntasi_smc_wake_release(&w, &fake_ops, &d, true, false),
+          "W16 registered: the release votes");
+    check(d.n == 1, "W16 no op 7 at a release with nothing asked");
+    check(!ntasi_smc_wake_release(&w, &fake_ops, &d, false, false), "W16 W1 session down");
+    check(!ntasi_smc_wake_release(&w, &fake_ops, &d, true, true), "W16 W2 answer owed");
+
+    /* W15: the session boots again inside the hold; the old registration does not count. */
+    d.shmem = 0x30de74000u;
+    ntasi_smc_wake_booted(&w);
+    check(!ntasi_smc_wake_may_vote(&w, true, false), "W15 no vote while a registration is owed");
+    check(ntasi_smc_wake_release(&w, &fake_ops, &d, true, false) && d.n == 2 &&
+              logged(&d, 1, CALL_OP7, 0x30de74000u, 0),
+          "W15 the release registers the new buffer, then votes");
+
+    /* W15: a release that cannot register does not vote. */
+    ntasi_smc_wake_booted(&w);
+    d.shmem = 0;
+    check(!ntasi_smc_wake_release(&w, &fake_ops, &d, true, false) && d.n == 2,
+          "W15 session down at the release: no op 7, no vote");
+    check(!ntasi_smc_wake_release(NULL, &fake_ops, &d, true, false) &&
+              !ntasi_smc_wake_release(&w, NULL, &d, true, false),
+          "NULL state or ops");
+
+    /* W4: a cold hold with the session down is not forgotten. */
+    ntasi_smc_wake_init(&w);
+    fake_reset(&d, 0x30de70000u);
+    fake_words(&d, wake_word(0, 0, 0), wake_word(1, WARNED, 0));
+    ntasi_smc_wake_booted(&w);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    d.shmem = 0;
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, true);
+    check(d.n == 1, "W4 cold without a session: no op 7 yet");
+    d.shmem = 0x30de70000u;
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    check(d.n == 4 && logged(&d, 1, CALL_OP7, 0x30de70000u, 0) && logged(&d, 2, CALL_ID, 0, 0) &&
+              logged(&d, 3, CALL_WRITE, NTASI_SMC_KEY_MBSE, NTASI_SMC_MBSE_WAKA),
+          "W4 the next hold with a session reads the word and sends what is owed");
+}
+
 int main(void)
 {
     test_key_map();
@@ -888,6 +938,7 @@ int main(void)
     test_sync_registration();
     test_sync_wake();
     test_sync_failures();
+    test_sync_release();
     printf("AppleSmcGpioCore: pin/key policy contract passed\n");
     return 0;
 }
