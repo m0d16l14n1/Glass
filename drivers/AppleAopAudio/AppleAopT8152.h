@@ -327,6 +327,12 @@ typedef struct _NTASI_AOP_T8152_STATE {
     WDFTIMER           DmaTimer;
     WDFTIMER           WatchdogTimer;
     BOOLEAN            WatchdogActive;
+
+    /* Power (protected by CtrlLock) */
+    BOOLEAN            Suspended;       /* D0 exit .. D0 entry: no hardware access */
+    BOOLEAN            HibernateExit;   /* the last D0 exit went into hibernation */
+    BOOLEAN            CircuitsCreated; /* the first start completed */
+    ULONG              ColdRestarts;
     ULONG              WatchdogTicks;
     ULONGLONG          DmaTimerTicks;
 
@@ -347,6 +353,8 @@ typedef struct _NTASI_AOP_T8152_STATE {
     BOOLEAN            SleepClosing;       /* release: no more kicks (under SleepLock) */
     BOOLEAN            SleepAmpsBack;      /* S11: amps were up, nothing latched */
     BOOLEAN            SleepSensorResync;  /* S10: fail the next sensor poll once (CtrlLock) */
+    BOOLEAN            SleepD0Pending;     /* S17: a wake in D3 left the amps/timers to D0 entry */
+    BOOLEAN            SleepD0Cold;        /* S17: that wake was cold: the jack codec too */
     ULONG              SleepAnswers;       /* S13: bit (ep - 0x20) answered; ..._ANSWER_AP */
     ULONG              ApPwrState;         /* the state the last 0xB answer named */
     ULONG              SleepLastResult;    /* enum ntasi_aop_sleep_result of the last stop */
@@ -375,8 +383,9 @@ BOOLEAN  AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated);
 NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
                                       WDFCMRESLIST ResourcesTranslated);
 VOID     AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter);
-VOID     AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter);
-VOID     AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter);
+VOID     AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter,
+                              WDF_POWER_DEVICE_STATE PreviousState);
+VOID     AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernating);
 
 /* speakerguardd v2 Windows kernel interlock (IOCTL 0x810..0x816) */
 VOID     AppleAopT8152Sgv2OnFileClose(PNTASI_AOP_T8152_STATE State,

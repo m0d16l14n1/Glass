@@ -4989,6 +4989,19 @@ typedef struct _AGXW_DEVICE {
     BOOLEAN SystemDevice;
     BOOLEAN GdiDevice;
     PAGXW_USER_UAT_STATE UserUatState;
+    /* Per-VM direct-only read-range cache for AgxwPrimaryWritesAcquireLocked
+     * (DeviceLock held). Keyed on (UatMutationGeneration, VmUatGen,
+     * AllocationShadowLookupGeneration). Each entry proves [StartVa, EndVa)
+     * contains zero shadow, primary, or DirectScanout leaves under the current
+     * UAT and shadow generations. */
+    uint64_t DirectReadRangeCacheUatGen;
+    uint64_t DirectReadRangeCacheShadowGen;
+    uint32_t DirectReadRangeCacheCount;
+    uint32_t DirectReadRangeCacheNext;
+    struct {
+        uint64_t StartVa;
+        uint64_t EndVa;
+    } DirectReadRangeCache[512];
 } AGXW_DEVICE, *PAGXW_DEVICE;
 
 #define AGXW_PROCESS_MAGIC 0x50585847u /* 'GXXP' */
@@ -5417,6 +5430,10 @@ struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
 /* DeviceLock held, PASSIVE: the GPU off's steps 2-4 (AppleAgxWddmUnifiedGpu.c). */
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
+/* DeviceLock held, PASSIVE: the session after hibernation. PowerLost is 0 while
+ * the firmware still runs, else an AGXW_G17_POWER_LOST_* reason. */
+ULONG AgxwG17SessionPowerLostLocked(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17SessionColdRestartLocked(PAGXW_ADAPTER Adapter);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
 PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext);

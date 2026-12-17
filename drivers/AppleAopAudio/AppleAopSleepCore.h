@@ -57,6 +57,12 @@
  * S16. The gate says "cold" (the SoC slept). That is the point of the sleep, not a loss: the run
  *      bit decides whether the AOP is warm or lost (S9); "cold" decides only whether the AP-side
  *      parts (the jack codec) are set up again.
+ * S17. The device is in D3 (Suspended, from the S0ix/S4 D0 exit) when a stop or a wake runs. The
+ *      D0 exit stopped the streams and the timers, and nothing may touch the codec or the amps
+ *      until the D0 entry has seen whether the AOP kept running. The AOP itself still runs in D3,
+ *      so its endpoints may be stopped and woken, but the timers, the amps (S11) and the jack
+ *      codec (S16) are left to the D0 entry: it brings them back only if it finds the AOP live,
+ *      and it starts no timer while the AOP sleeps (the wake does that).
  *
  * Pure: no allocation, no locks, no I/O. The transport is behind ops; the caller holds the
  * control lock around every call.
