@@ -34,6 +34,8 @@
 #include "../AppleDcp/AppleDcpDptxCore.h"
 #include "../AppleDcp/AppleDcpAvAudioCore.h"
 #include "../../common/dcp/AppleDcpExtBridge.h"
+#include "../../include/AppleSocSleepGate.h"
+#include "AppleDisplayExtSleepCore.h"
 
 #define DISPEXT_TAG 'txED'
 
@@ -319,6 +321,20 @@ typedef struct _DISPEXT_CONTEXT {
     BOOLEAN   BootTried;         /* the one firmware boot was used */
     BOOLEAN   BootFailed;
     ULONGLONG HpdLowSinceMs;
+
+    /* SoC sleep (AppleDisplayExtSleepCore.h D1-D12). The worker is the only owner of the member
+     * and of Sleep; the park and the release hardware take over once the worker is stopped (D9).
+     * Outside the ranges the park zeroes. */
+    APPLE_SOC_SLEEP_MEMBER SleepMember; /* Role = COUNT until the slot is known (D8) */
+    struct ntasi_dext_sleep Sleep;
+    BOOLEAN   SleepSlotKnown;           /* D8: set by the hardware resolve */
+    uint32_t  SleepSlot;
+    BOOLEAN   SleepSinkKnown;           /* D2: AppleTypeC answered the last poll */
+    BOOLEAN   SleepSinkPresent;         /* D1 */
+    BOOLEAN   SleepLost;                /* D6: lost power in a sleep; dead until D3 or reboot */
+    volatile LONG SleepWakeAsked;       /* D12: AppleDpAudio's power hold */
+    uint32_t  SleepVotes;               /* holds that voted with a generation */
+    uint32_t  SleepTick;
 } DISPEXT_CONTEXT, *PDISPEXT_CONTEXT;
 
 typedef struct _DISPEXT_DEVICE {
@@ -335,6 +351,13 @@ typedef struct _DISPEXT_DEVICE {
 
     volatile LONG    PreferredPort;  /* SELECT_PORT, -1 = automatic */
     volatile LONG    ActivePort;     /* engine used by handles without a port */
+
+    /* SoC sleep (D11: DcpExtSocSleep=1 in the service's Parameters key, default off) */
+    BOOLEAN          SleepEnabled;
+    PCALLBACK_OBJECT SleepGateObject;
+    PVOID            SleepGateRegistration;
+    PVOID            SleepDisplayRegistration;
+    volatile LONG    ConsoleOff;     /* GUID_CONSOLE_DISPLAY_STATE 0; on until it says so */
 
     DISPEXT_CONTEXT  Engine[DISPEXT_ENGINE_COUNT];
 } DISPEXT_DEVICE, *PDISPEXT_DEVICE;
@@ -2543,6 +2566,10 @@ static VOID DispExtAvAudioCallback(
     }
 
     if (Msg->Kind == AURORA_DCP_AV_MSG_POWER_HOLD) {
+        /* D12: a held port comes back before anything else on it. */
+        if (Msg->PortIndex < DISPEXT_ENGINE_COUNT) {
+            (VOID)InterlockedExchange(&Dev->Engine[Msg->PortIndex].SleepWakeAsked, 1);
+        }
         Msg->Status = ASI_DCP_AV_OK;
         return;
     }
@@ -2558,7 +2585,13 @@ static VOID DispExtAvAudioCallback(
         }
         Ctx = &Dev->Engine[Msg->PortIndex];
         KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
-        Msg->Status = DispExtAvAudioExecLinkOpLocked(Ctx, Msg);
+        if (Ctx->Sleep.held) {
+            /* D1, D12: no call reaches a held firmware; a held port has no sink anyway. */
+            (VOID)InterlockedExchange(&Ctx->SleepWakeAsked, 1);
+            Msg->Status = ASI_DCP_AV_ERR_NOT_FOUND;
+        } else {
+            Msg->Status = DispExtAvAudioExecLinkOpLocked(Ctx, Msg);
+        }
         KeReleaseMutex(&Ctx->Lock, FALSE);
     }
 }
@@ -2888,6 +2921,264 @@ static int DispExtAdtScanCallback(
     return 1;
 }
 
+/* -------------------------------------------------------------------------
+ * SoC sleep: the dcpext0/1 roles (AppleDisplayExtSleepCore.h D1-D12)
+ * ------------------------------------------------------------------------- */
+
+/* Status.LastError of a port whose firmware lost power in a SoC sleep (D6). */
+#define DISPEXT_ERR_SLEEP_LOST (-3001)
+
+/* wdm.h GUID_CONSOLE_DISPLAY_STATE {6FE69556-704A-47A0-8F24-C28D936FDA47}: 0 off, 1 on, 2 dimmed. */
+static const GUID kDispExtConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u, { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+/* D8: the role once the resolve knows the slot. The role only goes from none to one value, while
+ * the engine is not held, so the gate's callback may read it at any time. */
+static VOID DispExtSleepSetRole(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    int Role = ntasi_dext_sleep_role(Ctx->PortIndex, Ctx->SleepSlotKnown != FALSE, Ctx->SleepSlot);
+
+    if (Role >= 0 && Ctx->SleepMember.Role >= APPLE_SOC_ROLE_COUNT) {
+        WriteULongRelease((volatile ULONG *)&Ctx->SleepMember.Role,
+                          (ULONG)APPLE_SOC_ROLE_DCPEXT0 + (ULONG)Role);
+    }
+}
+
+/* D2: whether AppleTypeC sees DP on this port; no MMIO. Caller holds Ctx->Lock. */
+static VOID DispExtSleepPollSinkLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    APPLE_TYPEC_DP_STATE_REQUEST StateReq;
+    APPLE_TYPEC_DP_STATE_RESPONSE Sink;
+
+    RtlZeroMemory(&StateReq, sizeof(StateReq));
+    RtlZeroMemory(&Sink, sizeof(Sink));
+    StateReq.PortIndex = Ctx->PortIndex;
+    Ctx->SleepSinkKnown = NT_SUCCESS(DispExtCallTypeCIoctl(
+        IOCTL_APPLE_TYPEC_DP_GET_STATE, &StateReq, sizeof(StateReq), &Sink, sizeof(Sink)));
+    Ctx->SleepSinkPresent = Ctx->SleepSinkKnown && Sink.DpConn != 0u;
+}
+
+/* D3, D4, D7 */
+static enum ntasi_dext_fw DispExtSleepFwClass(_In_ PDISPEXT_CONTEXT Ctx)
+{
+    uint32_t State = Ctx->Status.State;
+
+    return ntasi_dext_sleep_fw_class(
+        Ctx->BootFailed || Ctx->SleepLost || State == APPLE_DISPEXT_STATE_ERROR,
+        Ctx->BootTried != FALSE,
+        State >= APPLE_DISPEXT_STATE_RTKIT_UP && State != APPLE_DISPEXT_STATE_ERROR,
+        State == APPLE_DISPEXT_STATE_DPTX_READY);
+}
+
+/*
+ * D6, D7, D4: leave the hold. Starting first (the gate's word), then the RUN bit of a firmware that
+ * was ready: Aura has restored the power words before any guest code ran. Caller holds Ctx->Lock
+ * and is the member's owner.
+ */
+static VOID DispExtSleepReleaseLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    BOOLEAN Cold = AppleSocSleepMemberStarting(&Ctx->SleepMember) != 0;
+    BOOLEAN Run = FALSE;
+    enum ntasi_dext_wake Wake;
+
+    if (ntasi_dext_sleep_needs_run(&Ctx->Sleep) && Ctx->CoprocBase != NULL) {
+        Run = (DispExtAscCpuRead32(Ctx, NTASI_ASC_CPU_CONTROL) & NTASI_ASC_CPU_CONTROL_START) != 0u;
+    }
+    Wake = ntasi_dext_sleep_release(&Ctx->Sleep, Cold, Run);
+    if (Wake == NTASI_DEXT_WAKE_LOST) {
+        /* Nothing is sent to a firmware without power: dead until D3 or a reboot (Linux parity). */
+        Ctx->SleepLost = TRUE;
+        Ctx->BootFailed = TRUE;
+        Ctx->Status.State = APPLE_DISPEXT_STATE_ERROR;
+        Ctx->Status.LastError = DISPEXT_ERR_SLEEP_LOST;
+    }
+    Ctx->AvAudioTelemetryDirty = TRUE;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID,
+               Wake == NTASI_DEXT_WAKE_LOST ? DPFLTR_ERROR_LEVEL : DPFLTR_INFO_LEVEL,
+               "AppleDisplayExt: port %u: SoC sleep return %d (cold %u run %u)\n",
+               Ctx->PortIndex, (int)Wake, (unsigned)Cold, (unsigned)Run);
+}
+
+/*
+ * One worker round of the sleep side, before any firmware work. TRUE: the engine is held and the
+ * round must not touch the coprocessor (no boot, no mailbox, no hotplug connect). Caller holds
+ * Ctx->Lock; only the worker calls it (gate 17).
+ */
+static BOOLEAN DispExtSleepStepLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    PDISPEXT_DEVICE Dev = Ctx->Parent;
+    struct ntasi_dext_sleep_inputs In;
+    BOOLEAN Poll;
+
+    if (!Dev->SleepEnabled) {
+        return FALSE;   /* D11 */
+    }
+    RtlZeroMemory(&In, sizeof(In));
+    In.enabled = ReadULongAcquire((volatile ULONG *)&Ctx->SleepMember.Role) < APPLE_SOC_ROLE_COUNT;
+    In.console_off = ReadAcquire(&Dev->ConsoleOff) != 0;
+    In.wake_asked = InterlockedExchange(&Ctx->SleepWakeAsked, 0) != 0;
+
+    /* D2: AppleTypeC every 50 ms while it matters; nothing known is kept from a console-on time. */
+    Poll = (++Ctx->SleepTick >= 5u);
+    if (Poll) {
+        Ctx->SleepTick = 0u;
+    }
+    if (!In.console_off && !Ctx->Sleep.held) {
+        Ctx->SleepSinkKnown = FALSE;
+    } else if (Poll) {
+        DispExtSleepPollSinkLocked(Ctx);
+    }
+    In.sink_known = Ctx->SleepSinkKnown != FALSE;
+    In.sink_present = Ctx->SleepSinkPresent != FALSE;
+    In.link_asserted = Ctx->LinkAsserted != FALSE;
+    In.audio_busy = Ctx->AvAudioOpen || Ctx->AvAudioPrepared || Ctx->AvAudioLinkRunning ||
+                    Ctx->AvAudioTxBusy || Ctx->AvAudioCallPending;
+    In.fw = DispExtSleepFwClass(Ctx);
+
+    if (Ctx->Sleep.held) {
+        if (!ntasi_dext_sleep_must_release(&Ctx->Sleep, &In)) {
+            return TRUE;   /* D5: no reason to come back */
+        }
+        DispExtSleepReleaseLocked(Ctx);
+        Ctx->SleepSinkKnown = FALSE;
+        return FALSE;
+    }
+    if (ntasi_dext_sleep_veto(&Ctx->Sleep, &In) != NTASI_DEXT_VETO_NONE) {
+        return FALSE;
+    }
+    (VOID)ntasi_dext_sleep_hold(&Ctx->Sleep, In.fw);
+    AppleSocSleepMemberStopped(&Ctx->SleepMember);
+    if (APPLE_SOC_GATE_LOAD64(&Ctx->SleepMember.Gen) != 0u) {
+        Ctx->SleepVotes++;
+    }
+    Ctx->AvAudioTelemetryDirty = TRUE;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "AppleDisplayExt: port %u: held for SoC sleep (fw %d)\n", Ctx->PortIndex, (int)In.fw);
+    return TRUE;
+}
+
+/* D9, gate 19: the worker is stopped; leave a hold without touching the hardware. */
+static VOID DispExtSleepAbandon(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    AppleSocSleepMemberLeave(&Ctx->SleepMember);
+    Ctx->Sleep.held = FALSE;
+}
+
+/* The PEP's ANNOUNCE (gate ready) and QUERY (an epoch starts): bind, and say again what each
+ * engine's State says. Never a stop or a start here (the worker owns those). */
+static VOID DispExtSleepGateCallback(_In_opt_ PVOID Context, _In_opt_ PVOID Argument1,
+                                     _In_opt_ PVOID Argument2)
+{
+    PDISPEXT_DEVICE Dev = (PDISPEXT_DEVICE)Context;
+    ULONG i;
+
+    if (Dev == NULL ||
+        (Argument1 != APPLE_SOC_SLEEP_GATE_ANNOUNCE && Argument1 != APPLE_SOC_SLEEP_GATE_QUERY)) {
+        return;
+    }
+    for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
+        AppleSocSleepMemberQuery(&Dev->Engine[i].SleepMember, (APPLE_SOC_SLEEP_GATE *)Argument2);
+    }
+}
+
+static NTSTATUS DispExtSleepDisplayCallback(_In_ LPCGUID SettingGuid, _In_reads_bytes_(ValueLength) PVOID Value,
+                                            _In_ ULONG ValueLength, _Inout_opt_ PVOID Context)
+{
+    PDISPEXT_DEVICE Dev = (PDISPEXT_DEVICE)Context;
+
+    if (Dev == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG) ||
+        !IsEqualGUID(SettingGuid, &kDispExtConsoleDisplayState)) {
+        return STATUS_SUCCESS;
+    }
+    /* Dimmed counts as on. */
+    (VOID)InterlockedExchange(&Dev->ConsoleOff, (*(const ULONG *)Value == 0u) ? 1 : 0);
+    return STATUS_SUCCESS;
+}
+
+/* D11: Services\AppleDisplayExt\Parameters DcpExtSocSleep (DWORD, absent = 0 = off). */
+static BOOLEAN DispExtSleepKnob(VOID)
+{
+    DECLARE_CONST_UNICODE_STRING(Name, L"DcpExtSocSleep");
+    WDFKEY Key = NULL;
+    ULONG Value = 0u;
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_READ,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
+        return FALSE;
+    }
+    if (!NT_SUCCESS(WdfRegistryQueryULong(Key, &Name, &Value))) {
+        Value = 0u;
+    }
+    WdfRegistryClose(Key);
+    return Value != 0u;
+}
+
+/* D11: with the knob on, join the gate and follow the console display. Whatever fails leaves the
+ * roles without a vote and the ports as before. PASSIVE_LEVEL, before the workers start. */
+static VOID DispExtSleepOpen(_Inout_ PDISPEXT_DEVICE Dev)
+{
+    APPLE_SOC_SLEEP_GATE *Gate = NULL;
+    OBJECT_ATTRIBUTES Attr;
+    UNICODE_STRING Name;
+
+    if (Dev->SleepEnabled || !DispExtSleepKnob()) {
+        return;
+    }
+    RtlInitUnicodeString(&Name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+    InitializeObjectAttributes(&Attr, &Name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&Dev->SleepGateObject, &Attr, TRUE, TRUE))) {
+        Dev->SleepGateObject = NULL;
+        return;
+    }
+    Dev->SleepGateRegistration = ExRegisterCallback(Dev->SleepGateObject, DispExtSleepGateCallback, Dev);
+    if (Dev->SleepGateRegistration == NULL) {
+        ObDereferenceObject(Dev->SleepGateObject);
+        Dev->SleepGateObject = NULL;
+        return;
+    }
+    /* Delivers the current state at once; until then the console counts as on. */
+    if (!NT_SUCCESS(PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Dev->Device),
+                                                   &kDispExtConsoleDisplayState,
+                                                   DispExtSleepDisplayCallback, Dev,
+                                                   &Dev->SleepDisplayRegistration))) {
+        Dev->SleepDisplayRegistration = NULL;
+        ExUnregisterCallback(Dev->SleepGateRegistration);
+        Dev->SleepGateRegistration = NULL;
+        ObDereferenceObject(Dev->SleepGateObject);
+        Dev->SleepGateObject = NULL;
+        return;
+    }
+    Dev->SleepEnabled = TRUE;
+    ExNotifyCallback(Dev->SleepGateObject, APPLE_SOC_SLEEP_GATE_HELLO, &Gate);
+    if (Gate != NULL) {
+        ULONG i;
+
+        for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
+            AppleSocSleepMemberQuery(&Dev->Engine[i].SleepMember, Gate);
+        }
+    }
+}
+
+/* After the engines stopped (each left its hold): no more callbacks. */
+static VOID DispExtSleepClose(_Inout_ PDISPEXT_DEVICE Dev)
+{
+    if (!Dev->SleepEnabled) {
+        return;
+    }
+    Dev->SleepEnabled = FALSE;
+    if (Dev->SleepDisplayRegistration != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(Dev->SleepDisplayRegistration);
+        Dev->SleepDisplayRegistration = NULL;
+    }
+    ExUnregisterCallback(Dev->SleepGateRegistration);
+    Dev->SleepGateRegistration = NULL;
+    ObDereferenceObject(Dev->SleepGateObject);
+    Dev->SleepGateObject = NULL;
+    (VOID)InterlockedExchange(&Dev->ConsoleOff, 0);
+}
+
 static VOID DispExtPublishHwTelemetry(_In_ PDISPEXT_CONTEXT Ctx)
 {
     const struct { PCWSTR Name; ULONG Value; } Values[] = {
@@ -2919,6 +3210,15 @@ static VOID DispExtPublishHwTelemetry(_In_ PDISPEXT_CONTEXT Ctx)
         { L"AvAudioChannels",  Ctx->AvCaps.max_channels },
         { L"AvAudioRates",     Ctx->AvCaps.rate_mask },
         { L"AvAudioBits",      Ctx->AvCaps.bitdepth_mask },
+        { L"SocSleepRole",     ReadULongAcquire((volatile ULONG *)&Ctx->SleepMember.Role) },
+        { L"SocSleepBound",    (Ctx->SleepMember.Gate != NULL ? 1u : 0u) |
+                                   (Ctx->Parent->SleepEnabled ? 2u : 0u) },
+        { L"SocSleepHolds",    Ctx->Sleep.holds },
+        { L"SocSleepVotes",    Ctx->SleepVotes },
+        { L"SocSleepWarm",     Ctx->Sleep.warm },
+        { L"SocSleepLost",     Ctx->Sleep.lost },
+        { L"SocSleepCold",     Ctx->Sleep.cold },
+        { L"SocSleepVeto",     Ctx->Sleep.last_veto },
     };
     WDFKEY Key = NULL;
     ULONG i;
@@ -2951,10 +3251,12 @@ static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
     uint32_t ChipId = 0;
     BOOLEAN AdtOk = FALSE;
     uint32_t SlotIdx = (Ctx->PortIndex < DISPEXT_ADT_MAX_SLOTS) ? Ctx->PortIndex : 0u;
+    uint32_t ChosenSlot = 0u;
     DISPEXT_ADT_SLOT Chosen;
 
     RtlZeroMemory(&Chosen, sizeof(Chosen));
     Ctx->MboxOffset = DISPEXT_DEFAULT_MBOX_OFF;
+    Ctx->SleepSlotKnown = FALSE;   /* D8 */
 
     /* Probe live Aura EL2 ADT (36-bit M1/M2 or 42-bit M1 Pro/Max - M6) */
     {
@@ -2981,9 +3283,11 @@ static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
                     RtlZeroMemory(Scan, sizeof(*Scan));
                     if (AppleAdtWalkProps(AdtFull, FullSize, DispExtAdtScanCallback, Scan)) {
                         const DISPEXT_ADT_SLOT *s = &Scan->Slots[SlotIdx];
+                        ChosenSlot = SlotIdx;
                         if (!(s->HasCoproc && s->HasDcpDart && s->HasDispDart) && SlotIdx != 0u) {
                             /* Single-dcpext SoCs (M1/M2/M3) route any USB-C port through slot 0 */
                             s = &Scan->Slots[0];
+                            ChosenSlot = 0u;
                         }
                         if (s->HasCoproc && s->HasDcpDart && s->HasDispDart) {
                             Chosen = *s;
@@ -3015,6 +3319,8 @@ static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->DcpDartSid      = (AdtOk && Chosen.HasDcpSid) ? Chosen.DcpDartSid : T8142_DART_DCPEXT0_SID;
         Ctx->DispDartSid     = (AdtOk && Chosen.HasDispSid) ? Chosen.DispDartSid : T8142_DART_DISPEXT0_SID;
         Ctx->HwSource        = DISPEXT_HW_SOURCE_PNP;
+        Ctx->SleepSlot       = 0u;   /* _CRS is dcpext0 */
+        Ctx->SleepSlotKnown  = TRUE;
     } else if (AdtOk && Scan != NULL && Chosen.CoprocSize >= (DISPEXT_DEFAULT_MBOX_OFF + 0x4000u)) {
         /* Tier 2: Dynamic live ADT discovery across all Apple Silicon M1-M6 SoCs */
         uint64_t copSz  = (Chosen.CoprocSize >= 0x10000u) ? 0x10000u : Chosen.CoprocSize;
@@ -3037,6 +3343,8 @@ static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
                                                 : (Chosen.DcpDartIsT6000 ? 0u : T8142_DART_DCPEXT0_SID);
         Ctx->DispDartSid     = Chosen.HasDispSid ? Chosen.DispDartSid : 0u;
         Ctx->HwSource        = DISPEXT_HW_SOURCE_ADT;
+        Ctx->SleepSlot       = ChosenSlot;
+        Ctx->SleepSlotKnown  = TRUE;
     } else if (ChipId == 0u || ChipId == 0x8142u) {
         /* Tier 3: T8142 fallback when ADT is unavailable */
         BOOLEAN IsPort0 = (Ctx->PortIndex == 0u);
@@ -3053,6 +3361,8 @@ static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->DcpDartSid      = IsPort0 ? T8142_DART_DCPEXT0_SID : T8142_DART_DCPEXT1_SID;
         Ctx->DispDartSid     = IsPort0 ? T8142_DART_DISPEXT0_SID : T8142_DART_DISPEXT1_SID;
         Ctx->HwSource        = DISPEXT_HW_SOURCE_FALLBACK;
+        Ctx->SleepSlot       = IsPort0 ? 0u : 1u;
+        Ctx->SleepSlotKnown  = TRUE;
     } else {
         if (Scan != NULL) {
             ExFreePoolWithTag(Scan, DISPEXT_TAG);
@@ -3311,6 +3621,7 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.LastError = (int32_t)Status;
             return Status;
         }
+        DispExtSleepSetRole(Ctx);
 
         Pa.QuadPart = (LONGLONG)Ctx->CoprocPa;
         Ctx->CoprocBase = (PUCHAR)MmMapIoSpaceEx(Pa, Ctx->CoprocSize, PAGE_READWRITE | PAGE_NOCACHE);
@@ -4204,7 +4515,9 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
             Ctx->NextConnectMs = DispExtNowMs() + 100ULL;
         }
 
-        if (Ctx->BootFailed || Ctx->Status.State == APPLE_DISPEXT_STATE_ERROR) {
+        if (DispExtSleepStepLocked(Ctx)) {
+            /* Held for a SoC sleep: nothing touches the coprocessor this round (D5). */
+        } else if (Ctx->BootFailed || Ctx->Status.State == APPLE_DISPEXT_STATE_ERROR) {
             /* The firmware only boots once per power cycle: nothing left to do. */
             Ctx->BootFailed = TRUE;
         } else if (Ctx->Status.State < APPLE_DISPEXT_STATE_DPTX_READY) {
@@ -4863,6 +5176,7 @@ static VOID DispExtUnmapHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
 static VOID DispExtStopEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
 {
     DispExtStopWorker(Ctx);
+    DispExtSleepAbandon(Ctx);   /* gate 19 */
     DispExtFreeAvMessages(Ctx);
     DispExtUnmapHardware(Ctx);
     Ctx->ParkedForSleep = FALSE;
@@ -4880,6 +5194,7 @@ static VOID DispExtParkForSleep(_Inout_ PDISPEXT_CONTEXT Ctx)
 
     DispExtStopWorker(Ctx);
     KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    DispExtSleepAbandon(Ctx);   /* D9: the worker is stopped; the session goes anyway */
     AudioWasAnnounced = Ctx->AvAudioAnnounced;
     LayerFmt = Ctx->LayerFmt;
     LayerColorspace = Ctx->LayerColorspace;
@@ -4915,6 +5230,8 @@ static VOID DispExtParkForSleep(_Inout_ PDISPEXT_CONTEXT Ctx)
     Ctx->DpSinceMs = 0ULL;
     Ctx->BootTried = FALSE;
     Ctx->BootFailed = FALSE;
+    Ctx->SleepLost = FALSE;      /* a new session after D3 (D6) */
+    Ctx->SleepSinkKnown = FALSE;
     Ctx->HpdLowSinceMs = 0ULL;
     Ctx->Status.DpConnected = 0u;
     Ctx->Status.Hpd = 0u;
@@ -4983,6 +5300,7 @@ static VOID DispExtInitEngine(_In_ PDISPEXT_DEVICE Dev, _In_ uint32_t Port)
     KeInitializeEvent(&Ctx->StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Ctx->ReconnectEvent, NotificationEvent, FALSE);
     DispExtSeedEngine(Ctx, Port);
+    AppleSocSleepMemberInit(&Ctx->SleepMember, APPLE_SOC_ROLE_COUNT);   /* D8: no role yet */
     Ctx->Status.Version = 1u;
     Ctx->Status.PortIndex = Port;
 }
@@ -5009,6 +5327,7 @@ static NTSTATUS DispExtEvtDevicePrepareHardware(
         }
     }
 
+    DispExtSleepOpen(Dev);
     for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
         NTSTATUS Status = DispExtStartWorker(&Dev->Engine[i]);
 
@@ -5035,6 +5354,7 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
     for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
         DispExtStopEngine(&Dev->Engine[i]);
     }
+    DispExtSleepClose(Dev);
     if (Dev->AvCallbackObj != NULL) {
         ObDereferenceObject(Dev->AvCallbackObj);
         Dev->AvCallbackObj = NULL;
