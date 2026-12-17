@@ -1084,6 +1084,7 @@ AppleMesaBioEvtIoDeviceControl(
     UNREFERENCED_PARAMETER(InputBufferLength);
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    AppleMesaBioSleepUse(ctx, IoControlCode);
 
     switch (IoControlCode) {
     case IOCTL_BIOMETRIC_GET_ATTRIBUTES:
@@ -1224,6 +1225,7 @@ AppleMesaBioEvtPrepareHardware(
     }
 #endif
 
+    AppleMesaBioSleepOpen(ctx);
     MESA_LOG(DPFLTR_INFO_LEVEL, "backend '%s' attached\n", ctx->Backend->ops->name);
     return STATUS_SUCCESS;
 }
@@ -1238,6 +1240,7 @@ AppleMesaBioEvtReleaseHardware(
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    AppleMesaBioSleepClose(ctx);
     if (ctx->Backend != NULL) {
         ctx->Backend->ops->release(ctx->Backend);
         ctx->Backend = NULL;
@@ -1257,8 +1260,9 @@ AppleMesaBioEvtD0Entry(
     WDF_POWER_DEVICE_STATE PreviousState
     )
 {
-    UNREFERENCED_PARAMETER(Device);
     UNREFERENCED_PARAMETER(PreviousState);
+
+    AppleMesaBioSleepStart(AppleMesaBioGetContext(Device));
     return STATUS_SUCCESS;
 }
 
@@ -1271,6 +1275,8 @@ AppleMesaBioEvtD0Exit(
     PAPPLE_MESA_BIO_CONTEXT ctx = AppleMesaBioGetContext(Device);
 
     UNREFERENCED_PARAMETER(TargetState);
+
+    AppleMesaBioSleepStop(ctx);
 
     /* Never leave a capture armed across a power transition: the SEP would be
      * resumed with an operation outstanding that nobody is waiting on. */
