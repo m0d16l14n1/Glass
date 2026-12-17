@@ -5363,7 +5363,16 @@ NTSTATUS AppleAopT8152SensorPollReports(PNTASI_AOP_T8152_STATE State,
     RtlZeroMemory(Out, sizeof(*Out));
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
-    if (State->AopBooted && ntasi_aop_sleep_broker_allowed(&State->Sleep)) /* S10 */
+    /*
+     * S10: refused while the AOP sleeps, so the sensors client takes the failure as a lost broker
+     * and, after the wake, waits for Ready and configures its sensors again. A success with no
+     * reports would leave the configure calls it made during the sleep unanswered.
+     */
+    if (State->AopBooted && !ntasi_aop_sleep_broker_allowed(&State->Sleep)) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (State->AopBooted)
         (VOID)T8152PumpMailboxesOnce(State);
 
     for (i = 0u; i < NTASI_AOP_BROKER_MAX_REPORTS && State->SensorReportCount > 0u; i++) {
