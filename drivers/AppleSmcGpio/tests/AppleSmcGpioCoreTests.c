@@ -380,6 +380,237 @@ static void test_charge_limit_mapping(void)
           "CHLS 100 -> no limit");
 }
 
+/* -- the SoC's sleep (AppleSmcGpioCore.h W1..W12) ------------------------ */
+
+#define ACC NTASI_SMC_WAKE_WORD_ACCEPTED
+#define LATE NTASI_SMC_WAKE_WORD_LATE
+#define WARNED NTASI_SMC_WAKE_WORD_WARNED
+#define PMVC NTASI_SMC_WAKE_WORD_PMVC
+
+static uint64_t wake_word(uint32_t wakes, uint64_t flags, uint32_t next_id)
+{
+    return ACC | wakes | flags |
+           ((uint64_t)next_id << NTASI_SMC_WAKE_WORD_NEXT_ID_SHIFT);
+}
+
+/* Runs every owed action with the given outcome; returns them in order. */
+static size_t wake_drain(struct ntasi_smc_wake *w, bool ok,
+                         enum ntasi_smc_wake_action *out, size_t max)
+{
+    size_t n = 0;
+    enum ntasi_smc_wake_action a;
+
+    while ((a = ntasi_smc_wake_next(w)) != NTASI_SMC_WAKE_NONE && n < max) {
+        out[n++] = a;
+        ntasi_smc_wake_done(w, a, ok);
+    }
+    return n;
+}
+
+static void test_wake_word_layout(void)
+{
+    /* Aura's hv_s2r_smc.h: wakes 0..31, LATE 32, WARNED 33, PMVC 34,
+     * next id 43..46, ACCEPTED 63; the keys as its KEY() packs them. */
+    check(NTASI_SMC_WAKE_WORD_WAKES == 0xffffffffull, "wakes field");
+    check(LATE == (1ull << 32) && WARNED == (1ull << 33) && PMVC == (1ull << 34),
+          "flag bits");
+    check(NTASI_SMC_WAKE_WORD_NEXT_ID_SHIFT == 43u, "next id field");
+    check(ACC == (1ull << 63), "accepted bit");
+    check(NTASI_SMC_KEY_MBSE == key4("MBSE") && NTASI_SMC_MBSE_WAKA == key4("waka") &&
+              NTASI_SMC_KEY_PMVC == key4("pmVC") && NTASI_SMC_PMVC_WAKE == 0x100u,
+          "W8 keys and values");
+}
+
+static void test_wake_refusals(void)
+{
+    struct ntasi_smc_wake w;
+
+    /* W12, W3: nothing registered, no vote. */
+    ntasi_smc_wake_init(&w);
+    check(!ntasi_smc_wake_may_vote(&w, true, false), "W12 no vote unregistered");
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_NONE, "W12 nothing owed");
+
+    /* W3: an Aura without op 7 answers 0; flags without ACCEPTED are ignored. */
+    ntasi_smc_wake_word(&w, 0, true);
+    check(!w.registered && !ntasi_smc_wake_may_vote(&w, true, false), "W3 answer 0");
+    ntasi_smc_wake_word(&w, (wake_word(3, LATE | WARNED | PMVC, 5) & ~ACC), false);
+    check(!w.registered && !w.known && ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_NONE,
+          "W3 no ACCEPTED, nothing taken from the word");
+
+    /* W3: accepted, no sleep yet: vote. */
+    ntasi_smc_wake_word(&w, wake_word(0, 0, 0), true);
+    check(w.registered && ntasi_smc_wake_may_vote(&w, true, false), "W3 accepted votes");
+    /* W1/W2: the session must be up and owe no answer. */
+    check(!ntasi_smc_wake_may_vote(&w, false, false), "W1 session down");
+    check(!ntasi_smc_wake_may_vote(&w, true, true), "W2 answer owed");
+    /* W3: registering 0 takes the vote away. */
+    ntasi_smc_wake_unregistered(&w);
+    check(!ntasi_smc_wake_may_vote(&w, true, false), "W3 unregistered");
+    check(!ntasi_smc_wake_may_vote(NULL, true, false), "NULL state");
+}
+
+static void test_wake_plans(void)
+{
+    struct ntasi_smc_wake w;
+    enum ntasi_smc_wake_action a[8];
+    size_t n;
+
+    /* W5: wakes = 0 is no sleep, even with flags. */
+    ntasi_smc_wake_init(&w);
+    ntasi_smc_wake_word(&w, wake_word(0, LATE | WARNED | PMVC, 7), false);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_NONE, "W5 wakes 0 owes nothing");
+
+    /* W7, W8: a clean sleep with both notices owed, not after a boot. */
+    ntasi_smc_wake_word(&w, wake_word(1, WARNED | PMVC, 9), false);
+    check(!ntasi_smc_wake_may_vote(&w, true, false), "W10 no vote while owed");
+    n = wake_drain(&w, true, a, 8);
+    check(n == 3 && a[0] == NTASI_SMC_WAKE_NEXT_ID && a[1] == NTASI_SMC_WAKE_WAKA &&
+              a[2] == NTASI_SMC_WAKE_PMVC,
+          "W7 then W8 waka then pmVC");
+    check(w.next_id == 9, "W7 next id from the word");
+    check(ntasi_smc_wake_may_vote(&w, true, false), "W10 votes once done");
+
+    /* W5: the same word again (latched) does nothing. */
+    ntasi_smc_wake_word(&w, wake_word(1, WARNED | PMVC, 9), false);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_NONE, "W5 latched word acted on once");
+    /* ... nor after a session boot. */
+    ntasi_smc_wake_word(&w, wake_word(1, LATE | WARNED | PMVC, 9), true);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_NONE, "W5 survives a restart");
+
+    /* W5: equality, not order (Aura's count restarts after hibernation). */
+    ntasi_smc_wake_word(&w, wake_word(1, PMVC, 0), false);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_NONE, "W5 same count");
+    ntasi_smc_wake_word(&w, wake_word(2, 0, 4), false);
+    n = wake_drain(&w, true, a, 8);
+    check(n == 1 && a[0] == NTASI_SMC_WAKE_NEXT_ID && w.next_id == 4, "W7 only an id");
+    ntasi_smc_wake_word(&w, wake_word(1, PMVC, 2), false);
+    n = wake_drain(&w, true, a, 8);
+    check(n == 2 && a[0] == NTASI_SMC_WAKE_NEXT_ID && a[1] == NTASI_SMC_WAKE_PMVC,
+          "W5 a lower count is a new sleep");
+    check(w.next_id == 2, "W7 next id 2");
+
+    /* W7: next id is 4 bits. */
+    ntasi_smc_wake_word(&w, wake_word(3, 0, 15) | (1ull << 47), false);
+    n = wake_drain(&w, true, a, 8);
+    check(n == 1 && w.next_id == 15, "W7 next id 15, neighbour bits ignored");
+}
+
+static void test_wake_late(void)
+{
+    struct ntasi_smc_wake w;
+    enum ntasi_smc_wake_action a[8];
+    size_t n;
+
+    /* W6: LATE restarts, no id (the boot starts its own count), then notices. */
+    ntasi_smc_wake_init(&w);
+    ntasi_smc_wake_word(&w, wake_word(0, 0, 0), true);
+    ntasi_smc_wake_word(&w, wake_word(1, LATE | WARNED | PMVC, 6), false);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_RESTART, "W6 restart first");
+    ntasi_smc_wake_done(&w, NTASI_SMC_WAKE_RESTART, true);
+    /* The restart's own registration reads the same latched word: no second restart. */
+    ntasi_smc_wake_word(&w, wake_word(1, LATE | WARNED | PMVC, 6), true);
+    n = wake_drain(&w, true, a, 8);
+    check(n == 2 && a[0] == NTASI_SMC_WAKE_WAKA && a[1] == NTASI_SMC_WAKE_PMVC,
+          "W6 one restart, then W8; no W7 after a boot");
+
+    /* W6: a failed restart is still recorded; the next boot's registration is fresh. */
+    ntasi_smc_wake_word(&w, wake_word(2, LATE, 3), false);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_RESTART, "W6 restart owed");
+    ntasi_smc_wake_done(&w, NTASI_SMC_WAKE_RESTART, false);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_NONE, "W6 restart recorded before it is tried");
+    check(!w.stuck, "W6 a failed restart is not a failed notice");
+    ntasi_smc_wake_word(&w, wake_word(2, LATE, 3), true);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_NONE, "W6 no restart after a boot");
+
+    /* W6: LATE arriving first at a fresh registration (a boot before the look). */
+    ntasi_smc_wake_word(&w, wake_word(3, LATE | WARNED, 1), true);
+    n = wake_drain(&w, true, a, 8);
+    check(n == 1 && a[0] == NTASI_SMC_WAKE_WAKA, "W6 fresh LATE: no restart, no id");
+
+    /* W6: LATE owed, then a boot happens for another reason before it ran. */
+    ntasi_smc_wake_word(&w, wake_word(4, LATE, 2), false);
+    ntasi_smc_wake_word(&w, wake_word(4, LATE, 2), true);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_NONE, "W6 a boot settles an owed restart");
+    /* W7 likewise: an id owed, then a boot. */
+    ntasi_smc_wake_word(&w, wake_word(5, 0, 2), false);
+    ntasi_smc_wake_word(&w, wake_word(5, 0, 2), true);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_NONE, "W7 a boot settles an owed id");
+}
+
+static void test_wake_failures(void)
+{
+    struct ntasi_smc_wake w;
+    enum ntasi_smc_wake_action a[8];
+    size_t n;
+    uint32_t i;
+
+    /* W8: a failed notice stays owed and is tried again, in order. */
+    ntasi_smc_wake_init(&w);
+    ntasi_smc_wake_word(&w, wake_word(1, WARNED | PMVC, 0), true);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_WAKA, "W8 waka first");
+    ntasi_smc_wake_done(&w, NTASI_SMC_WAKE_WAKA, false);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_WAKA, "W8 waka again after a failure");
+    check(!ntasi_smc_wake_may_vote(&w, true, false), "W10 no vote with waka owed");
+    ntasi_smc_wake_done(&w, NTASI_SMC_WAKE_WAKA, true);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_PMVC, "W8 then pmVC");
+
+    /* W9: NTASI_SMC_WAKE_TRIES failures in all: stuck, nothing owed, never votes. */
+    for (i = 2; i < NTASI_SMC_WAKE_TRIES; i++) {
+        ntasi_smc_wake_done(&w, NTASI_SMC_WAKE_PMVC, false);
+        check(!w.stuck && ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_PMVC, "W9 below the limit");
+    }
+    check(w.failures == NTASI_SMC_WAKE_TRIES - 1u, "W9 failures counted per sleep");
+    /* a success does not reset the count within one sleep... */
+    ntasi_smc_wake_word(&w, wake_word(1, WARNED | PMVC, 0), false);
+    check(w.failures == NTASI_SMC_WAKE_TRIES - 1u, "W9 same sleep keeps its count");
+    ntasi_smc_wake_done(&w, NTASI_SMC_WAKE_PMVC, false);
+    check(w.stuck, "W9 stuck at the limit");
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_NONE, "W9 nothing more once stuck");
+    check(!ntasi_smc_wake_may_vote(&w, true, false), "W9 never votes once stuck");
+    /* W9: a later sleep does not unstick it either. */
+    ntasi_smc_wake_word(&w, wake_word(2, 0, 0), true);
+    check(w.stuck && !ntasi_smc_wake_may_vote(&w, true, false), "W9 until the driver loads again");
+    ntasi_smc_wake_init(&w);
+    check(!w.stuck, "W9 a new load starts clean");
+
+    /* W9: a new sleep starts its own count. */
+    ntasi_smc_wake_word(&w, wake_word(1, PMVC, 0), true);
+    ntasi_smc_wake_done(&w, NTASI_SMC_WAKE_PMVC, false);
+    ntasi_smc_wake_word(&w, wake_word(2, PMVC, 0), true);
+    check(w.failures == 0u, "W9 count per sleep");
+    n = wake_drain(&w, true, a, 8);
+    check(n == 1 && a[0] == NTASI_SMC_WAKE_PMVC, "W9 new sleep's pmVC");
+
+    /* An action that is not owed changes nothing. */
+    ntasi_smc_wake_done(&w, NTASI_SMC_WAKE_WAKA, false);
+    ntasi_smc_wake_done(&w, NTASI_SMC_WAKE_NONE, false);
+    check(w.failures == 0u && !w.stuck, "done() for nothing owed is ignored");
+    ntasi_smc_wake_done(NULL, NTASI_SMC_WAKE_WAKA, false);
+    check(ntasi_smc_wake_next(NULL) == NTASI_SMC_WAKE_NONE, "NULL next");
+}
+
+static void test_wake_reload(void)
+{
+    struct ntasi_smc_wake w;
+    enum ntasi_smc_wake_action a[8];
+    size_t n;
+
+    /* W11: a fresh load reads a word from an earlier sleep: notices only. */
+    ntasi_smc_wake_init(&w);
+    ntasi_smc_wake_word(&w, wake_word(4, LATE | WARNED | PMVC, 11), true);
+    n = wake_drain(&w, true, a, 8);
+    check(n == 2 && a[0] == NTASI_SMC_WAKE_WAKA && a[1] == NTASI_SMC_WAKE_PMVC,
+          "W11 first word after a load: notices, no restart, no id");
+    check(w.known && w.wakes == 4u, "W11 count kept");
+    /* W3: the driver goes away and comes back (D0 exit/entry): owed work survives. */
+    ntasi_smc_wake_word(&w, wake_word(5, WARNED, 0), false);
+    ntasi_smc_wake_unregistered(&w);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_NEXT_ID, "W3 owed survives unregistering");
+    ntasi_smc_wake_word(&w, wake_word(5, WARNED, 0), true);
+    check(ntasi_smc_wake_next(&w) == NTASI_SMC_WAKE_WAKA,
+          "W3 the boot settles the id; the notice stays owed");
+}
+
 int main(void)
 {
     test_key_map();
@@ -391,6 +622,12 @@ int main(void)
     test_mask_planning();
     test_diag_preprocess_ownership();
     test_charge_limit_mapping();
+    test_wake_word_layout();
+    test_wake_refusals();
+    test_wake_plans();
+    test_wake_late();
+    test_wake_failures();
+    test_wake_reload();
     printf("AppleSmcGpioCore: pin/key policy contract passed\n");
     return 0;
 }

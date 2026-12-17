@@ -332,4 +332,127 @@ uint32_t ntasi_smc_fan_slew_rpm(uint32_t current_rpm,
                                 uint32_t dt_ms,
                                 bool emergency);
 
+/*
+ * The SoC's sleep and this driver's SMC session.
+ *
+ * During Modern Standby Aura may sleep the whole SoC (its winsleep=5).  The SMC is never stopped:
+ * Aura sends the SMC's last stop and its wake half itself, on this driver's session (the buffer
+ * the SMC gave it at SMC_INITIALIZE), as Linux's macsmc does for T8142: MBSE = slpw, pmVC = 0x101,
+ * MBSE = slpa, then on the way back MBSE = waka, 15 ms, pmVC = 0x100.  Aura takes the buffer only
+ * from this driver (AURASTBY op 7, through the PEP's gate: a driver makes no HVC of its own), and
+ * its answer, the op 7 word, says what the last sleep left for the driver to finish.
+ *
+ * Failure modes, each answered below by the number:
+ *
+ *  W1. Aura sleeps the SoC while a command of this driver is under way: its answer would be taken
+ *      by Aura, or Aura's by it.  The SMC role votes "down" only between commands: every hold of
+ *      the driver's SMC lock starts by clearing the vote and ends by giving it again, and every
+ *      command runs under the lock.  The session polls with a busy stall, so a command in flight
+ *      keeps its vCPU running and no whole freeze can happen during it.
+ *  W2. A command timed out and its answer is still owed: it may come during Aura's stop and be
+ *      taken for one of Aura's.  No vote while the session owes an answer
+ *      (ntasi_smc_session_answer_owed()); the late answer, when it comes, clears it, and so does
+ *      a session boot.
+ *  W3. Aura has no buffer, or one that is stale (the session booted again and the SMC gave a new
+ *      one).  Every session boot registers its buffer again before the vote; an answer without
+ *      ACCEPTED (an Aura without op 7 answers 0) means no vote at all.  The driver going away
+ *      registers 0, so Aura refuses the sleep (its SMC_NO_BUFFER) rather than use a buffer nobody
+ *      watches.
+ *  W4. A sleep happened: the driver does not know of it until its next look.  Every lock hold
+ *      starts with the gate's member check, which reads the SoC generation; a change means a
+ *      sleep, and the driver reads the op 7 word again (registering the same buffer) before any
+ *      command.
+ *  W5. The word is latched, never acknowledged: read again it says the same thing.  The driver
+ *      acts on it only when its sleep count (wakes) differs from the one it last handled, and
+ *      keeps that count in a driver static, which a session restart does not clear.  Equality,
+ *      not order: Aura's count starts again after a hibernation.  wakes = 0 means no sleep yet:
+ *      nothing to do.
+ *  W6. LATE: an answer Aura gave up on may still come and match one of this session's ids.  The
+ *      driver boots its session again (a new SMC_INITIALIZE, a new buffer) and registers that.
+ *      A registration that follows a session boot has satisfied LATE already, so it never
+ *      restarts: one restart per sleep at most, whatever the restart's own registration reads.
+ *      The restart is recorded before it is tried; a failed boot leaves the session down, and the
+ *      next boot (ensure-session) registers as any other.
+ *  W7. Not LATE: Aura's ids ran on from 0; this session's next id may then equal one of Aura's
+ *      answers' still in the SMC.  The driver continues from the word's next id (0..15).  Not
+ *      after a session boot, which starts its own count.
+ *  W8. WARNED (slpw out, waka not) or PMVC (pmVC = 0x101 out, 0x100 not): every later SMC
+ *      command may fail or the SMC may stay in its sleep state.  The driver sends MBSE = waka,
+ *      waits 15 ms, then pmVC = 0x100, as Linux's resume does, on its own session, after the
+ *      restart or the id (W6, W7).  A notice is recorded only once it succeeded.
+ *  W9. A notice keeps failing.  At most NTASI_SMC_WAKE_TRIES failures per sleep; then the driver
+ *      gives up on that sleep, is stuck, and never votes again until it loads again: the SoC then
+ *      never sleeps (fail-closed).
+ * W10. Anything owed (W6, W7, W8) and not yet done: no vote, so no second sleep starts before
+ *      the first one's wake is finished.
+ * W11. The driver loads again (update, crash) between a sleep and its handling: the static is
+ *      gone, and the first word read is acted on.  The registration then follows a session boot
+ *      (W6, W7 hold); only waka and pmVC = 0x100 may be sent a second time, both notices Linux
+ *      sends on every resume.
+ * W12. No gate (no PEP, an Aura without the SoC sleep) or a gate of another version: no HVC is
+ *      made, nothing is registered, the driver runs as before.
+ *
+ * Pure state, no locking: the driver calls everything below under its SMC lock.
+ */
+
+/* AURASTBY op 7's answer, as Aura's hv_s2r_smc_word() packs it. */
+#define NTASI_SMC_WAKE_WORD_WAKES 0xffffffffull
+#define NTASI_SMC_WAKE_WORD_LATE (1ull << 32)
+#define NTASI_SMC_WAKE_WORD_WARNED (1ull << 33)
+#define NTASI_SMC_WAKE_WORD_PMVC (1ull << 34)
+#define NTASI_SMC_WAKE_WORD_NEXT_ID_SHIFT 43u
+#define NTASI_SMC_WAKE_WORD_ACCEPTED (1ull << 63)
+
+/* W8: the keys and values of Linux's macsmc T8142 resume. */
+#define NTASI_SMC_KEY_MBSE 0x4d425345u  /* "MBSE" */
+#define NTASI_SMC_MBSE_WAKA 0x77616b61u /* "waka" */
+#define NTASI_SMC_KEY_PMVC 0x706d5643u  /* "pmVC" */
+#define NTASI_SMC_PMVC_WAKE 0x100u
+#define NTASI_SMC_WAKE_PMVC_DELAY_MS 15u
+
+#define NTASI_SMC_WAKE_TRIES 3u /* W9 */
+
+enum ntasi_smc_wake_action {
+    NTASI_SMC_WAKE_NONE = 0,
+    NTASI_SMC_WAKE_RESTART, /* W6: boot the session again, then register */
+    NTASI_SMC_WAKE_NEXT_ID, /* W7: set the session's next id to next_id */
+    NTASI_SMC_WAKE_WAKA,    /* W8: write MBSE = waka */
+    NTASI_SMC_WAKE_PMVC,    /* W8: wait 15 ms after a waka, write pmVC = 0x100 */
+};
+
+struct ntasi_smc_wake {
+    uint32_t wakes;     /* W5: the sleep last handled (or being handled) */
+    bool known;         /* W5, W11: some word was read since the driver loaded */
+    bool registered;    /* W3: Aura accepted the buffer */
+    bool restart;       /* W6, owed */
+    bool next_id_owed;  /* W7, owed */
+    uint8_t next_id;    /* W7 */
+    bool waka;          /* W8, owed */
+    bool pmvc;          /* W8, owed */
+    uint32_t failures;  /* W9: for this sleep */
+    bool stuck;         /* W9 */
+};
+
+/* W12: a driver static starts zeroed; this is the same. */
+void ntasi_smc_wake_init(struct ntasi_smc_wake *w);
+
+/*
+ * W3, W5, W6, W7, W11: the op 7 answer at a registration.  @fresh: the session booted since it
+ * last registered.
+ */
+void ntasi_smc_wake_word(struct ntasi_smc_wake *w, uint64_t word, bool fresh);
+
+/* W3: the driver registered 0 (it goes away or its session is down). */
+void ntasi_smc_wake_unregistered(struct ntasi_smc_wake *w);
+
+/* W6..W8: the next thing owed, in order; NONE when nothing is (or the driver is stuck). */
+enum ntasi_smc_wake_action ntasi_smc_wake_next(const struct ntasi_smc_wake *w);
+
+/* W6..W9: what came of the action ntasi_smc_wake_next() gave.  A restart is recorded whatever
+ * @ok says (it is recorded before it is tried, W6). */
+void ntasi_smc_wake_done(struct ntasi_smc_wake *w, enum ntasi_smc_wake_action action, bool ok);
+
+/* W1, W2, W3, W9, W10: may the SMC role say "down" now. */
+bool ntasi_smc_wake_may_vote(const struct ntasi_smc_wake *w, bool session_up, bool answer_owed);
+
 #endif
