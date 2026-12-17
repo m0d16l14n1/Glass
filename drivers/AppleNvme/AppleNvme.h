@@ -64,6 +64,7 @@
  * allocates crashlog/syslog/IOReport buffers from this region.
  */
 #define APPLE_NVME_DUMP_POOL_SIZE       (128u * 1024u)
+#define APPLE_NVME_DUMP_POOL_REQUEST    (384u * 1024u)
 #define APPLE_NVME_MAX_TRANSFER         (1024u * 1024u)
 #define APPLE_NVME_MAX_BREAKS           257u
 #define APPLE_NVME_PRP_LIST_PAGES       2u
@@ -161,6 +162,9 @@ typedef struct _APPLE_NVME_ADAPTER {
     struct ntasi_sart_runtime Sart;
     struct ntasi_ans_controller Controller;
     struct ntasi_ans_block_device BlockDevice;
+    PVOID DumpBounceBuffer;
+    ULONGLONG DumpBounceDma;
+    ULONG DumpBounceSize;
     struct ntasi_apple_nvme_scsi_policy ScsiPolicy;
 
     BOOLEAN ResourcesMapped;

@@ -270,6 +270,7 @@ AppleSmcButtonsEvtDeviceAdd(
     RtlZeroMemory(context, sizeof(*context));
     context->Device = device;
     KeInitializeEvent(&context->PollStop, NotificationEvent, FALSE);
+    KeInitializeEvent(&context->DisplayEvent, SynchronizationEvent, FALSE);
     AppleSmcButtonsLinkInit(&context->Link);
 
     if (lidSwitch) {
@@ -345,6 +346,31 @@ AppleSmcButtonsReadParameter(
     return value;
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kSmcButtonsConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u, { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+AppleSmcButtonsDisplayCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_SMC_BUTTONS_CONTEXT ctx = (PAPPLE_SMC_BUTTONS_CONTEXT)Context;
+    LONG off;
+
+    if (ctx == NULL || Value == NULL || ValueLength < sizeof(ULONG) ||
+        !IsEqualGUID(SettingGuid, &kSmcButtonsConsoleDisplayState))
+        return STATUS_SUCCESS;
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    if (InterlockedExchange(&ctx->DisplayOff, off) != off)
+        KeSetEvent(&ctx->DisplayEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 AppleSmcButtonsEvtD0Entry(
     WDFDEVICE Device,
@@ -384,11 +410,18 @@ AppleSmcButtonsEvtD0Entry(
         /* fall through: still start polling so state is observable */
     }
 
+    InterlockedExchange(&context->DisplayOff, 0);
     status = AppleSmcButtonsStartPolling(context);
     if (!NT_SUCCESS(status)) {
         BTN_LOG(DPFLTR_ERROR_LEVEL, "poll thread not started (%08lX)\n",
                 (ULONG)status);
         return status;
+    }
+    if (context->DisplayCbHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device), &kSmcButtonsConsoleDisplayState,
+                AppleSmcButtonsDisplayCallback, context, &context->DisplayCbHandle)))
+            context->DisplayCbHandle = NULL;
     }
     return STATUS_SUCCESS;
 }
@@ -403,6 +436,11 @@ AppleSmcButtonsEvtD0Exit(
 
     UNREFERENCED_PARAMETER(TargetState);
 
+    if (context->DisplayCbHandle != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(context->DisplayCbHandle);
+        context->DisplayCbHandle = NULL;
+    }
+    InterlockedExchange(&context->DisplayOff, 0);
     /* Join the poll thread before returning: it owns the only SMC link. */
     AppleSmcButtonsStopPolling(context);
     return STATUS_SUCCESS;

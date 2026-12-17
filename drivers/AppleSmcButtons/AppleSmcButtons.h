@@ -115,6 +115,9 @@ typedef struct _APPLE_SMC_BUTTONS_CONTEXT {
     /* Poll thread. */
     PKTHREAD PollThread;
     KEVENT PollStop;
+    KEVENT DisplayEvent;
+    volatile LONG DisplayOff;
+    PVOID DisplayCbHandle;
     BOOLEAN PollRunning;
 
     /*

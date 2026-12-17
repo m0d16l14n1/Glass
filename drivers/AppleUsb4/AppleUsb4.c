@@ -3617,7 +3617,8 @@ VOID AppleUsb4EvtPollWorkItem(WDFWORKITEM WorkItem)
 VOID AppleUsb4EvtPollTimer(WDFTIMER Timer)
 {
     PAPPLE_USB4_DEVICE_CONTEXT ctx = AppleUsb4GetContext(WdfTimerGetParentObject(Timer));
-    if (!ctx->Stopping && ctx->PollWorkItem) {
+    if (!ctx->Stopping && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0 &&
+        ctx->PollWorkItem) {
         WdfWorkItemEnqueue(ctx->PollWorkItem);
     }
 }
@@ -4224,15 +4225,49 @@ NTSTATUS AppleUsb4EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
     return STATUS_SUCCESS;
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kUsb4ConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u, { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS AppleUsb4DisplayCallback(
+    LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context)
+{
+    PAPPLE_USB4_DEVICE_CONTEXT ctx = (PAPPLE_USB4_DEVICE_CONTEXT)Context;
+    LONG off;
+
+    if (ctx == NULL || Value == NULL || ValueLength < sizeof(ULONG) ||
+        !IsEqualGUID(SettingGuid, &kUsb4ConsoleDisplayState)) {
+        return STATUS_SUCCESS;
+    }
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    if (InterlockedExchange(&ctx->DisplayOff, off) != off && ctx->PollTimer) {
+        if (off) {
+            WdfTimerStop(ctx->PollTimer, FALSE);
+        } else if (!ctx->Stopping) {
+            WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(200));
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AppleUsb4EvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     UNREFERENCED_PARAMETER(PreviousState);
     PAPPLE_USB4_DEVICE_CONTEXT ctx = AppleUsb4GetContext(Device);
     ctx->Stopping = FALSE;
+    InterlockedExchange(&ctx->DisplayOff, 0);
+    if (ctx->DisplayCbHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device), &kUsb4ConsoleDisplayState,
+                AppleUsb4DisplayCallback, ctx, &ctx->DisplayCbHandle))) {
+            ctx->DisplayCbHandle = NULL;
+        }
+    }
     if (ctx->PollWorkItem) {
         WdfWorkItemEnqueue(ctx->PollWorkItem);
     }
-    if (ctx->PollTimer) {
+    if (ctx->PollTimer && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
         WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(200));
     }
     return STATUS_SUCCESS;
@@ -4242,6 +4277,11 @@ NTSTATUS AppleUsb4EvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState
 {
     PAPPLE_USB4_DEVICE_CONTEXT ctx = AppleUsb4GetContext(Device);
     ctx->Stopping = TRUE;
+    if (ctx->DisplayCbHandle != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(ctx->DisplayCbHandle);
+        ctx->DisplayCbHandle = NULL;
+    }
+    InterlockedExchange(&ctx->DisplayOff, 0);
     if (ctx->PollTimer) {
         WdfTimerStop(ctx->PollTimer, TRUE);
     }

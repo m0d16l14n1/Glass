@@ -303,6 +303,7 @@ typedef struct _DISPEXT_CONTEXT {
     PKTHREAD WorkerThread;
     KEVENT   StopEvent;
     KEVENT   ReconnectEvent;
+    KEVENT   SleepEvent;
     volatile LONG Stopping;
     BOOLEAN  ParkedForSleep;  /* D0Exit to D3 stopped the worker; D0Entry restarts it */
 
@@ -441,7 +442,7 @@ static NTSTATUS DispExtWaitBackBufferRetiredLocked(
             LARGE_INTEGER LockTmo;
             if (RemUs > 25000ULL) RemUs = 25000ULL;
             if (RemUs < 250ULL)   RemUs = 250ULL;
-            KeReleaseMutex(&Ctx->Lock, FALSE);
+        KeReleaseMutex(&Ctx->Lock, FALSE);
             WaitInt.QuadPart = -((LONGLONG)RemUs * 10LL);
             KeDelayExecutionThread(KernelMode, FALSE, &WaitInt);
             LockTmo.QuadPart = -(5000LL * 10000LL);
@@ -2560,7 +2561,7 @@ static VOID DispExtAvAudioCallback(
                 Ctx->AvElements.count != 0u) {
                 Ctx->AvAudioNeedsNotifyPlug = TRUE;
             }
-            KeReleaseMutex(&Ctx->Lock, FALSE);
+        KeReleaseMutex(&Ctx->Lock, FALSE);
         }
         return;
     }
@@ -2569,6 +2570,7 @@ static VOID DispExtAvAudioCallback(
         /* D12: a held port comes back before anything else on it. */
         if (Msg->PortIndex < DISPEXT_ENGINE_COUNT) {
             (VOID)InterlockedExchange(&Dev->Engine[Msg->PortIndex].SleepWakeAsked, 1);
+            KeSetEvent(&Dev->Engine[Msg->PortIndex].SleepEvent, IO_NO_INCREMENT, FALSE);
         }
         Msg->Status = ASI_DCP_AV_OK;
         return;
@@ -2588,6 +2590,7 @@ static VOID DispExtAvAudioCallback(
         if (Ctx->Sleep.held) {
             /* D1, D12: no call reaches a held firmware; a held port has no sink anyway. */
             (VOID)InterlockedExchange(&Ctx->SleepWakeAsked, 1);
+            KeSetEvent(&Ctx->SleepEvent, IO_NO_INCREMENT, FALSE);
             Msg->Status = ASI_DCP_AV_ERR_NOT_FOUND;
         } else {
             Msg->Status = DispExtAvAudioExecLinkOpLocked(Ctx, Msg);
@@ -3092,7 +3095,15 @@ static NTSTATUS DispExtSleepDisplayCallback(_In_ LPCGUID SettingGuid, _In_reads_
         return STATUS_SUCCESS;
     }
     /* Dimmed counts as on. */
-    (VOID)InterlockedExchange(&Dev->ConsoleOff, (*(const ULONG *)Value == 0u) ? 1 : 0);
+    {
+        LONG Off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+        if (InterlockedExchange(&Dev->ConsoleOff, Off) != Off) {
+            ULONG i;
+            for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
+                KeSetEvent(&Dev->Engine[i].SleepEvent, IO_NO_INCREMENT, FALSE);
+            }
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -4482,16 +4493,28 @@ static VOID DispExtHotplugLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
     }
 }
 
+static VOID DispExtSleepNoWakeTimerFired(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+
+    UNREFERENCED_PARAMETER(Timer);
+    if (Ctx != NULL) {
+        KeSetEvent(&Ctx->SleepEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
 {
     PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)StartContext;
+    PEX_TIMER NoWakeTimer = ExAllocateTimer(DispExtSleepNoWakeTimerFired, Ctx, EX_TIMER_NO_WAKE);
     uint32_t HotplugTick = 0;
+    BOOLEAN LastHeld = FALSE;
 
     /* Short initial delay so AppleTypeC is up first */
     DispExtSleepMs(250u);
 
     while (!InterlockedCompareExchange(&Ctx->Stopping, 0, 0)) {
-        PVOID Events[2] = { &Ctx->StopEvent, &Ctx->ReconnectEvent };
+        PVOID Events[3] = { &Ctx->StopEvent, &Ctx->ReconnectEvent, &Ctx->SleepEvent };
         BOOLEAN NotifyPlug = FALSE;
         BOOLEAN NotifyUnplug = FALSE;
         BOOLEAN PublishTelemetry = FALSE;
@@ -4499,13 +4522,29 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         LARGE_INTEGER Timeout;
         NTSTATUS WaitSt;
 
-        Timeout.QuadPart = -(10LL * 10000LL); /* 10 ms poll */
-        WaitSt = KeWaitForMultipleObjects(2, Events, WaitAny, Executive, KernelMode, FALSE, &Timeout, NULL);
+        if (LastHeld && NoWakeTimer != NULL) {
+            /* Held for SoC sleep: avoid 10 ms wakeable timers (which trip aura's 10 s minimum
+             * alarm). SleepEvent wakes us immediately on display-on or AV audio hold; the no-wake
+             * timer only runs when the platform is already awake (60 s nominal, unlimited tolerance). */
+            EXT_SET_PARAMETERS Params;
+            ExInitializeSetTimerParameters(&Params);
+            Params.NoWakeTolerance = EX_TIMER_UNLIMITED_TOLERANCE;
+            (VOID)ExSetTimer(NoWakeTimer, -(60LL * 1000LL * 10000LL), 0, &Params);
+            WaitSt = KeWaitForMultipleObjects(3, Events, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+            (VOID)ExCancelTimer(NoWakeTimer, NULL);
+        } else {
+            Timeout.QuadPart = -(10LL * 10000LL); /* 10 ms poll */
+            WaitSt = KeWaitForMultipleObjects(3, Events, WaitAny, Executive, KernelMode, FALSE, &Timeout, NULL);
+        }
         if (WaitSt == STATUS_WAIT_0) {
             break;
         }
 
         KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+        if (WaitSt == STATUS_WAIT_2 && Ctx->Sleep.held) {
+            /* Poll AppleTypeC immediately when woken out of a held sleep wait. */
+            Ctx->SleepTick = 5u;
+        }
         if (WaitSt == STATUS_WAIT_1) {
             KeClearEvent(&Ctx->ReconnectEvent);
             if (Ctx->LinkAsserted) {
@@ -4587,6 +4626,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
             Ctx->AvAudioNextTelemetryMs = DispExtNowMs() + 1000ULL;
             PublishTelemetry = TRUE;
         }
+        LastHeld = Ctx->Sleep.held != FALSE;
         KeReleaseMutex(&Ctx->Lock, FALSE);
 
         /* Always fire callbacks outside Ctx->Lock to avoid lock inversion. */
@@ -4602,6 +4642,9 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         }
     }
 
+    if (NoWakeTimer != NULL) {
+        (VOID)ExDeleteTimer(NoWakeTimer, TRUE, TRUE, NULL);
+    }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -4763,7 +4806,7 @@ static VOID DispExtEvtIoDeviceControl(
                     }
                 }
             }
-            KeReleaseMutex(&Ctx->Lock, FALSE);
+        KeReleaseMutex(&Ctx->Lock, FALSE);
             break;
         }
 
@@ -5116,6 +5159,7 @@ static NTSTATUS DispExtStartWorker(_Inout_ PDISPEXT_CONTEXT Ctx)
     InterlockedExchange(&Ctx->Stopping, 0);
     KeClearEvent(&Ctx->StopEvent);
     KeClearEvent(&Ctx->ReconnectEvent);
+    KeClearEvent(&Ctx->SleepEvent);
 
     Status = PsCreateSystemThread(
         &ThreadHandle,
@@ -5299,6 +5343,7 @@ static VOID DispExtInitEngine(_In_ PDISPEXT_DEVICE Dev, _In_ uint32_t Port)
     KeInitializeMutex(&Ctx->Lock, 0u);
     KeInitializeEvent(&Ctx->StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Ctx->ReconnectEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Ctx->SleepEvent, SynchronizationEvent, FALSE);
     DispExtSeedEngine(Ctx, Port);
     AppleSocSleepMemberInit(&Ctx->SleepMember, APPLE_SOC_ROLE_COUNT);   /* D8: no role yet */
     Ctx->Status.Version = 1u;

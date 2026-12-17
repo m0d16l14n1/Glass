@@ -1659,7 +1659,8 @@ VOID AppleTypeCEvtPollWorkItem(WDFWORKITEM WorkItem) {
 VOID AppleTypeCEvtPollTimer(WDFTIMER Timer) {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(device);
-    if (!ctx->Stopping && ctx->PollWorkItem != NULL) {
+    if (!ctx->Stopping && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0 &&
+        ctx->PollWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->PollWorkItem);
     }
 }
@@ -2145,6 +2146,11 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     ctx->Stopping = TRUE;
+    if (ctx->DisplayCbHandle != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(ctx->DisplayCbHandle);
+        ctx->DisplayCbHandle = NULL;
+    }
+    InterlockedExchange(&ctx->DisplayOff, 0);
     if (ctx->PollTimer != NULL) {
         WdfTimerStop(ctx->PollTimer, TRUE);
     }
@@ -2200,6 +2206,31 @@ static void ResetPortsAfterColdBootLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
     }
 }
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kTypeCConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u, { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS AppleTypeCDisplayCallback(
+    LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = (PAPPLE_TYPEC_DEVICE_CONTEXT)Context;
+    LONG off;
+
+    if (ctx == NULL || Value == NULL || ValueLength < sizeof(ULONG) ||
+        !IsEqualGUID(SettingGuid, &kTypeCConsoleDisplayState)) {
+        return STATUS_SUCCESS;
+    }
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    if (InterlockedExchange(&ctx->DisplayOff, off) != off && ctx->PollTimer != NULL) {
+        if (off) {
+            WdfTimerStop(ctx->PollTimer, FALSE);
+        } else if (!ctx->Stopping) {
+            WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(100));
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState) {
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(Device);
 
@@ -2235,7 +2266,15 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
 
     WdfWaitLockRelease(ctx->Lock);
 
-    if (ctx->PollTimer != NULL) {
+    InterlockedExchange(&ctx->DisplayOff, 0);
+    if (ctx->DisplayCbHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device), &kTypeCConsoleDisplayState,
+                AppleTypeCDisplayCallback, ctx, &ctx->DisplayCbHandle))) {
+            ctx->DisplayCbHandle = NULL;
+        }
+    }
+    if (ctx->PollTimer != NULL && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0) {
         WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(100));
     }
     return STATUS_SUCCESS;
@@ -2245,6 +2284,11 @@ NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Targ
     PAPPLE_TYPEC_DEVICE_CONTEXT ctx = AppleTypeCGetContext(Device);
 
     ctx->Stopping = TRUE;
+    if (ctx->DisplayCbHandle != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(ctx->DisplayCbHandle);
+        ctx->DisplayCbHandle = NULL;
+    }
+    InterlockedExchange(&ctx->DisplayOff, 0);
     if (ctx->PollTimer != NULL) {
         WdfTimerStop(ctx->PollTimer, TRUE);
     }

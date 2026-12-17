@@ -187,6 +187,8 @@ typedef struct _WIFI_DEVICE {
      * at DISPATCH_LEVEL. Lock order: Bus.Lock -> DataLock -> QueueLock/Fifo.Lock. */
     KSPIN_LOCK DataLock;
     WDFTIMER Timer, DataTimer;
+    volatile LONG DisplayOff;
+    PVOID DisplayCbHandle;
     volatile LONG64 LastDataActivity;
     volatile LONG DataTimerFast;
     WDFQUEUE ControlQueue;

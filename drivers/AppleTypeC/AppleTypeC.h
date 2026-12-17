@@ -114,6 +114,8 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     WDFWAITLOCK     DpLock;
     WDFTIMER        PollTimer;
     WDFWORKITEM     PollWorkItem;
+    volatile LONG   DisplayOff;
+    PVOID           DisplayCbHandle;
     BOOLEAN         Stopping;
     BOOLEAN         HibernateExit; /* last D0Exit was for S4: hardware is cold on the next D0Entry */
 

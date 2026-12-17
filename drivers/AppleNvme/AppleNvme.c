@@ -2148,6 +2148,24 @@ AllocateControllerMemory(
         Adapter, NTASI_ANS_IDENTIFY_DATA_SIZE, NTASI_ANS_DATA_ALIGN,
         &physical);
     Adapter->BlockDevice.dma_address = physical;
+    Adapter->DumpBounceBuffer = NULL;
+    Adapter->DumpBounceDma = 0;
+    Adapter->DumpBounceSize = 0;
+    if (Adapter->CrashDumpMode && Adapter->Pool.Size > APPLE_NVME_DUMP_POOL_SIZE) {
+        static const ULONG candidates[] = { 256u * 1024u, 128u * 1024u, 64u * 1024u };
+        for (ULONG i = 0; i < RTL_NUMBER_OF(candidates); ++i) {
+            if (Adapter->Pool.Size - Adapter->Pool.Offset >= candidates[i] + NTASI_ANS_DATA_ALIGN) {
+                physical = 0;
+                Adapter->DumpBounceBuffer = PoolAllocate(
+                    Adapter, candidates[i], NTASI_ANS_DATA_ALIGN, &physical);
+                if (Adapter->DumpBounceBuffer != NULL) {
+                    Adapter->DumpBounceDma = physical;
+                    Adapter->DumpBounceSize = candidates[i];
+                    break;
+                }
+            }
+        }
+    }
 
     if (Adapter->AdminMemory.commands == NULL ||
         Adapter->AdminMemory.completions == NULL ||
@@ -3932,10 +3950,44 @@ QuiesceForHibernate(
 }
 
 static BOOLEAN
+OwnedSartGrantsArmed(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    uint16_t owned = (uint16_t)(Adapter->Sart.used_entries &
+                                ~Adapter->Sart.protected_entries);
+
+    if (owned == 0u)
+        return FALSE;
+    for (unsigned int entry = 0; entry < NTASI_SART_MAX_ENTRIES; ++entry) {
+        ULONGLONG base;
+        ULONGLONG size;
+        UCHAR flags;
+
+        if (!(owned & (uint16_t)(1u << entry)))
+            continue;
+        if (ntasi_sart_runtime_read(&Adapter->Sart, entry, &flags, &base,
+                                    &size) != NTASI_SART_RUNTIME_OK ||
+            flags == 0)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN
 RestartAfterPowerDown(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter
     )
 {
+    static const struct ntasi_ans_controller_ops controllerOps = {
+        .read32 = NvmeRead32,
+        .write32 = NvmeWrite32,
+        .dma_read_barrier = DmaBarrier,
+        .dma_write_barrier = DmaBarrier,
+        .service = NvmeService,
+        .synchronize = NULL,
+    };
+    BOOLEAN wasQuiesced = Adapter->HibernateQuiesced != FALSE;
     BOOLEAN cpuRunning = (Adapter->Asc.ops.cpu_read32 != NULL &&
                           ntasi_asc_cpu_running(&Adapter->Asc)) ? TRUE : FALSE;
     BOOLEAN bootOk = (NvmeRead32(Adapter, NTASI_ANS_REG_BOOT_STATUS) ==
@@ -3943,13 +3995,12 @@ RestartAfterPowerDown(
     BOOLEAN ownGrantArmed = FALSE;
     enum ntasi_apple_nvme_power_up_action action;
 
-    if (Adapter->Sart.ops.read32 != NULL && Adapter->Pool.PhysicalBase != 0 &&
-        Adapter->Pool.Size != 0) {
-        ownGrantArmed = DumpRegionAlreadyPermitted(Adapter);
+    if (Adapter->Sart.ops.read32 != NULL) {
+        ownGrantArmed = OwnedSartGrantsArmed(Adapter);
     }
 
     action = ntasi_apple_nvme_power_up_action(
-        Adapter->HibernateQuiesced != FALSE,
+        wasQuiesced != FALSE,
         cpuRunning != FALSE, bootOk != FALSE, ownGrantArmed != FALSE);
 
     Adapter->HibernateQuiesced = FALSE;
@@ -3960,13 +4011,21 @@ RestartAfterPowerDown(
         Adapter->NvmeHw != NULL && Adapter->Controller.ops.read32 != NULL) {
         int status;
         ANS_LOG("D0 resume: aborted hibernate detected; restarting NVMe in place\n");
+        /* Pass a separate controllerOps: ntasi_ans_controller_start_variant() zeroes Controller first. */
         status = ntasi_ans_controller_start_variant(
-            &Adapter->Controller, &Adapter->Controller.ops, Adapter->NvmeHw,
+            &Adapter->Controller, &controllerOps, Adapter->NvmeHw,
             Adapter, Adapter->NvmeHw->max_queue_depth, APPLE_NVME_POLL_LIMIT,
             &Adapter->AdminMemory, &Adapter->IoMemory);
         if (status == NTASI_ANS_CONTROLLER_OK) {
             Adapter->HardwareReady = TRUE;
             if (!Adapter->CrashDumpMode && Adapter->AsyncSlotCount > 0) {
+                Adapter->Controller.ops.synchronize = NvmeSynchronize;
+                InterlockedExchange(&Adapter->AsyncInFlightCount, 0);
+                InterlockedExchange(&Adapter->AsyncCompHead, 0);
+                InterlockedExchange(&Adapter->AsyncCompTail, 0);
+                InterlockedExchange(&Adapter->AsyncCompDraining, 0);
+                Adapter->AsyncFreeMask = (Adapter->AsyncSlotCount >= 64u) ?
+                                         -1LL : ((1LL << Adapter->AsyncSlotCount) - 1LL);
                 KeMemoryBarrier();
                 InterlockedExchange(&Adapter->AsyncIoActive, 1);
             }
@@ -3976,6 +4035,12 @@ RestartAfterPowerDown(
                 status);
     }
 
+    if (wasQuiesced && ownGrantArmed) {
+        /* Same-boot aborted hibernate fallback: release our old RTKit SART grants before
+         * StartHardware() rescans and would mark them protected. (Cold S4 resume has
+         * ownGrantArmed == FALSE so new-boot firmware grants are untouched.) */
+        ntasi_rtkit_runtime_release_buffers(&Adapter->Rtkit);
+    }
     return StartHardware(Adapter);
 }
 
@@ -4814,9 +4879,11 @@ AppleNvmeHwFindAdapter(
                     (ULONG)APPLE_NVME_DUMP_POOL_SIZE);
             return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
         }
+        ULONG markLen = ConfigInfo->DumpRegion.Length > APPLE_NVME_DUMP_POOL_REQUEST ?
+                        APPLE_NVME_DUMP_POOL_REQUEST : ConfigInfo->DumpRegion.Length;
         storStatus = StorPortMarkDumpMemory(
             adapter, ConfigInfo->DumpRegion.VirtualBase,
-            APPLE_NVME_DUMP_POOL_SIZE, 0);
+            markLen, 0);
         ANS_LOG("dump mark: StorPortMarkDumpMemory=%lu base=%p length=%lu\n",
                 storStatus, ConfigInfo->DumpRegion.VirtualBase,
                 (ULONG)APPLE_NVME_DUMP_POOL_SIZE);
@@ -4957,13 +5024,16 @@ AppleNvmeHwFindAdapter(
                     (ULONG)APPLE_NVME_DUMP_POOL_SIZE);
             return RecordFindAdapterResult(adapter, SP_RETURN_ERROR);
         }
+        ULONG dumpLen = ConfigInfo->DumpRegion.Length > APPLE_NVME_DUMP_POOL_REQUEST ?
+                        APPLE_NVME_DUMP_POOL_REQUEST : ConfigInfo->DumpRegion.Length;
         adapter->Pool.Base = ConfigInfo->DumpRegion.VirtualBase;
-        adapter->Pool.Size = APPLE_NVME_DUMP_POOL_SIZE;
+        adapter->Pool.Size = dumpLen;
         physical = ConfigInfo->DumpRegion.PhysicalBase;
         contiguousLength = ConfigInfo->DumpRegion.Length;
     } else {
-        /* Reserve this now; crash StorPort returns it as DumpRegion later. */
-        ConfigInfo->RequestedDumpBufferSize = APPLE_NVME_DUMP_POOL_SIZE;
+        /* Reserve enough for controller queues plus a multi-block hiber bounce buffer when
+         * StorPort allows it; dump init still succeeds with APPLE_NVME_DUMP_POOL_SIZE (128 KiB). */
+        ConfigInfo->RequestedDumpBufferSize = APPLE_NVME_DUMP_POOL_REQUEST;
         /*
          * Hand the LBA fence and the opt-in to the hiber/resume copies.  They
          * run above PASSIVE_LEVEL and cannot read the registry, and nothing
@@ -5097,6 +5167,34 @@ AppleNvmeHwPassiveInitialize(PVOID DeviceExtension)
     PublishStartTelemetry(adapter, TRUE);
     StorPortNotification(BusChangeDetected, adapter, (UCHAR)0);
     AppleNvmeGateOpen();
+    if (AppleNvmeSocSleep != 0) {
+        STOR_POFX_DEVICE_V2 poFx;
+        BOOLEAN d3Cold = FALSE;
+        ULONG poStatus;
+
+        RtlZeroMemory(&poFx, sizeof(poFx));
+        poFx.Version = STOR_POFX_DEVICE_VERSION_V2;
+        poFx.Size = STOR_POFX_DEVICE_V2_SIZE;
+        poFx.ComponentCount = 1;
+        poFx.Flags = STOR_POFX_DEVICE_FLAG_IDLE_TIMEOUT |
+                     STOR_POFX_DEVICE_FLAG_NO_UNIT_REGISTRATION |
+                     STOR_POFX_DEVICE_FLAG_DUMP_ALWAYS_POWER_ON;
+        poFx.AdapterIdleTimeoutInMS = 10000;
+        poFx.Components[0].Version = STOR_POFX_COMPONENT_VERSION_V1;
+        poFx.Components[0].Size = STOR_POFX_COMPONENT_SIZE;
+        poFx.Components[0].FStateCount = 1;
+        poFx.Components[0].DeepestWakeableFState = 0;
+        poFx.Components[0].Id = STORPORT_POFX_ADAPTER_GUID;
+        poFx.Components[0].FStates[0].Version = STOR_POFX_COMPONENT_IDLE_STATE_VERSION_V1;
+        poFx.Components[0].FStates[0].Size = STOR_POFX_COMPONENT_IDLE_STATE_SIZE;
+        poFx.Components[0].FStates[0].TransitionLatency = 0;
+        poFx.Components[0].FStates[0].ResidencyRequirement = 0;
+        poFx.Components[0].FStates[0].NominalPower = STOR_POFX_UNKNOWN_POWER;
+        poStatus = StorPortInitializePoFxPower(adapter, NULL,
+                                               (PSTOR_POFX_DEVICE)&poFx, &d3Cold);
+        ANS_LOG("SoC sleep: StorPortInitializePoFxPower status=0x%lx d3cold=%u\n",
+                poStatus, (unsigned)d3Cold);
+    }
     return TRUE;
 }
 
@@ -5721,7 +5819,45 @@ Bounce:
             DrainAsyncIo(Adapter, TRUE);
             pausedAsync = TRUE;
         }
-        if (Write) {
+        ULONG bounceBlockSize = Adapter->BlockDevice.media.block_size;
+        if (Adapter->DumpBounceBuffer != NULL && bounceBlockSize != 0u &&
+            Adapter->DumpBounceSize >= bounceBlockSize) {
+            ULONG maxBlocks = Adapter->DumpBounceSize / bounceBlockSize;
+            ULONG doneBlocks = 0;
+            PUCHAR host = (PUCHAR)bounceBuffer;
+            status = NTASI_ANS_BLOCK_OK;
+            while (doneBlocks < Blocks && status == NTASI_ANS_BLOCK_OK) {
+                ULONG chunk = Blocks - doneBlocks;
+                ULONG chunkBytes;
+                struct ntasi_ans_dma_segment seg;
+                if (chunk > maxBlocks)
+                    chunk = maxBlocks;
+                chunkBytes = chunk * bounceBlockSize;
+                if (Write)
+                    RtlCopyMemory(Adapter->DumpBounceBuffer,
+                                  host + (SIZE_T)doneBlocks * bounceBlockSize, chunkBytes);
+                seg.address = Adapter->DumpBounceDma;
+                seg.length = chunkBytes;
+                if (ntasi_ans_prp_build(&seg, 1u, chunkBytes, Adapter->PrpLists,
+                                        APPLE_NVME_PRP_LIST_PAGES, &mapping) != NTASI_ANS_PRP_OK) {
+                    status = NTASI_ANS_BLOCK_ERR_BUFFER;
+                    break;
+                }
+                ntasi_ans_cmd_rw(&command,
+                                 Write ? NTASI_ANS_CMD_WRITE : NTASI_ANS_CMD_READ,
+                                 Adapter->BlockDevice.media.nsid, Lba + doneBlocks,
+                                 (chunk - 1u) | (Fua && (doneBlocks + chunk == Blocks) ?
+                                                 NVME_CDW12_FUA : 0u),
+                                 mapping.prp1, mapping.prp2);
+                status = ntasi_ans_controller_execute(
+                    &Adapter->Controller, &Adapter->Controller.io, &command,
+                    Write ? NTASI_ANS_DMA_TO_DEVICE : NTASI_ANS_DMA_FROM_DEVICE, NULL);
+                if (status == NTASI_ANS_CONTROLLER_OK && !Write)
+                    RtlCopyMemory(host + (SIZE_T)doneBlocks * bounceBlockSize,
+                                  Adapter->DumpBounceBuffer, chunkBytes);
+                doneBlocks += chunk;
+            }
+        } else if (Write) {
             status = ntasi_ans_block_write(&Adapter->BlockDevice, Lba, Blocks,
                                            bounceBuffer,
                                            Srb->DataTransferLength);
@@ -6192,6 +6328,16 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         return TRUE;
     }
     Srb->ScsiStatus = SCSISTAT_GOOD;
+    if (Srb->Function == SRB_FUNCTION_SHUTDOWN && adapter->SleepParked &&
+        !adapter->Fatal && adapter->DumpMode == 0) {
+        /* ParkForSocSleep() already drained, flushed and halted the controller. Handle above
+         * the !HardwareReady gate because HardwareReady is FALSE while parked. */
+        LeaveSocSleepPark(adapter);
+        (void)StopHardware(adapter);
+        Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        CompleteRequest(adapter, Srb);
+        return TRUE;
+    }
     if (!adapter->HardwareReady || adapter->Fatal) {
         Srb->SrbStatus = SRB_STATUS_NO_HBA;
         CompleteRequest(adapter, Srb);
@@ -6218,9 +6364,6 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         break;
     case SRB_FUNCTION_SHUTDOWN:
         if (adapter->ScsiPolicy.read_only) {
-            Srb->SrbStatus = SRB_STATUS_SUCCESS;
-        } else if (adapter->SleepParked) {
-            LeaveSocSleepPark(adapter);
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
         } else {
             BOOLEAN pausedAsync = FALSE;
@@ -6322,8 +6465,10 @@ AppleNvmeHwResetBus(PVOID DeviceExtension, ULONG PathId)
     if (adapter->DumpMode != 0)
         return TRUE;
     if (!adapter->HardwareReady) {
-        if (adapter->SleepParked)
-            LeaveSocSleepPark(adapter);
+        if (adapter->SleepParked) {
+            adapter->HardwareReady = ReturnFromSocSleep(adapter);
+            return adapter->HardwareReady;
+        }
         return FALSE;
     }
     (void)StopHardware(adapter);
@@ -6354,6 +6499,12 @@ AppleNvmeHwAdapterControl(
         if (adapter->DumpMode == 0 &&
             list->MaxControlType > ScsiRestartAdapter)
             list->SupportedTypeList[ScsiRestartAdapter] = TRUE;
+        if (adapter->DumpMode == 0 && AppleNvmeSocSleep != 0) {
+            if (list->MaxControlType > ScsiAdapterPoFxPowerRequired)
+                list->SupportedTypeList[ScsiAdapterPoFxPowerRequired] = TRUE;
+            if (list->MaxControlType > ScsiAdapterPoFxPowerActive)
+                list->SupportedTypeList[ScsiAdapterPoFxPowerActive] = TRUE;
+        }
         return ScsiAdapterControlSuccess;
     }
     case ScsiStopAdapter:
@@ -6378,8 +6529,11 @@ AppleNvmeHwAdapterControl(
             return adapter->HardwareReady ? ScsiAdapterControlSuccess :
                                             ScsiAdapterControlUnsuccessful;
         }
-        return StartHardware(adapter) ? ScsiAdapterControlSuccess :
-                                        ScsiAdapterControlUnsuccessful;
+        return RestartAfterPowerDown(adapter) ? ScsiAdapterControlSuccess :
+                                                ScsiAdapterControlUnsuccessful;
+    case ScsiAdapterPoFxPowerRequired:
+    case ScsiAdapterPoFxPowerActive:
+        return ScsiAdapterControlSuccess;
     default:
         return ScsiAdapterControlUnsuccessful;
     }

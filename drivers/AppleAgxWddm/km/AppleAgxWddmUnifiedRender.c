@@ -8676,6 +8676,7 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
         if (idle)
         {
             (VOID)InterlockedExchange(&st->PowerSuspended, 1);
+            (VOID)AgxwG17rSocReleaseLocked(st);
             if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted &&
                 st->Boot->current_effort != 0u)
                 (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
@@ -8699,6 +8700,7 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter)
         idle = (st->InflightSlot == 0u && st->PendingCount == 0u &&
                 InterlockedCompareExchange(&st->Outstanding, 0, 0) == 0);
         (VOID)InterlockedExchange(&st->PowerSuspended, 1);
+        (VOID)AgxwG17rSocReleaseLocked(st);
         if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted &&
             st->Boot->current_effort != 0u)
             (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);

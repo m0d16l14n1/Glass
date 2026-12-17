@@ -474,8 +474,20 @@ AppleSmcButtonsPollRoutine(
     interval.QuadPart = -((LONGLONG)APPLE_SMC_BUTTONS_POLL_INTERVAL_MS * 10000);
 
     for (;;) {
-        NTSTATUS wait = KeWaitForSingleObject(&context->PollStop, Executive,
-                                              KernelMode, FALSE, &interval);
+        NTSTATUS wait;
+        if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0) {
+            /* Pause 60 ms SMC polling while the display is off so the CPU can reach
+             * S2R and APPLE_SOC_ROLE_SMC is not bounced. Hardware wake sources bring
+             * the SoC back on lid/power-button press and flip DisplayOff back to 0. */
+            PVOID events[2] = { &context->PollStop, &context->DisplayEvent };
+            wait = KeWaitForMultipleObjects(2, events, WaitAny, Executive,
+                                            KernelMode, FALSE, NULL, NULL);
+            if (wait == STATUS_WAIT_0)
+                break;
+            continue;
+        }
+        wait = KeWaitForSingleObject(&context->PollStop, Executive,
+                                     KernelMode, FALSE, &interval);
         if (wait == STATUS_SUCCESS)
             break; /* stop event signalled */
         AppleSmcButtonsPollOnce(context);

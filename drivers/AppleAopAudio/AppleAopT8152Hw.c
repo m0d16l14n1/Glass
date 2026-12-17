@@ -3548,7 +3548,7 @@ static VOID T8152SleepInputs(PNTASI_AOP_T8152_STATE State, struct ntasi_aop_slee
     In->gate_bound = gate != NULL;
     In->epoch = gate != NULL && gate->EpochActive != 0u &&
                 InterlockedCompareExchange(&State->SleepDisplayOn, 0, 0) == 0;
-    In->booted = State->AopBooted != FALSE && !State->Suspended && !State->HibernateExit;
+    In->booted = State->AopBooted != FALSE && !State->HibernateExit;
     In->streams_idle = !State->SvcHpai.Running && !State->SvcSpkr.Running &&
                        !State->SvcCout.Running && !State->SvcCin.Running &&
                        !State->LeapUp && !State->SpeakerRenderRunning &&
@@ -3900,17 +3900,18 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
     if (State == NULL)
         return STATUS_INVALID_DEVICE_STATE;
 
-    /* S10, S12: wake first; held to the end, so no stop starts under this stream. */
+    /* S10, S12: check Suspended before waking a sleeping AOP; keep SleepLock -> CtrlLock order. */
     WdfWaitLockAcquire(State->SleepLock, NULL);
-    T8152SleepWake(State);
     WdfWaitLockAcquire(State->CtrlLock, NULL);
-    if (State->Sleep.lost) { /* S9 */
+    if (State->Suspended) {
         WdfWaitLockRelease(State->CtrlLock);
         WdfWaitLockRelease(State->SleepLock);
         return STATUS_DEVICE_NOT_READY;
     }
-
-    if (State->Suspended) {
+    WdfWaitLockRelease(State->CtrlLock);
+    T8152SleepWake(State);
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+    if (State->Sleep.lost || State->Suspended) { /* S9 */
         WdfWaitLockRelease(State->CtrlLock);
         WdfWaitLockRelease(State->SleepLock);
         return STATUS_DEVICE_NOT_READY;
@@ -5245,13 +5246,16 @@ VOID AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernating)
     Adapter->HardwareReady = FALSE;
     WdfWaitLockRelease(st->CtrlLock);
 
-    /* Ensure no in-flight or re-queued sleep work re-enters SoC sleep during D3/S4/S5. */
-    if (st->SleepWork != NULL)
-        WdfWorkItemFlush(st->SleepWork);
-    if (st->SleepLock != NULL) {
-        WdfWaitLockAcquire(st->SleepLock, NULL);
-        T8152SleepWake(st);
-        WdfWaitLockRelease(st->SleepLock);
+    /* S17: flush/wake any in-flight sleep work only on hibernation (non-hibernating D3 may span
+     * a SoC sleep without revoking APPLE_SOC_ROLE_AOP). */
+    if (Hibernating) {
+        if (st->SleepWork != NULL)
+            WdfWorkItemFlush(st->SleepWork);
+        if (st->SleepLock != NULL) {
+            WdfWaitLockAcquire(st->SleepLock, NULL);
+            T8152SleepWake(st);
+            WdfWaitLockRelease(st->SleepLock);
+        }
     }
 }
 

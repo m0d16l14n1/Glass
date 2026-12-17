@@ -94,6 +94,9 @@ typedef struct _SMCS_CONTEXT {
 
     /* Poll thread */
     KEVENT       StopEvent;
+    KEVENT       DisplayEvent;
+    volatile LONG DisplayOff;
+    PVOID        DisplayCbHandle;
     HANDLE       PollThreadHandle;
     PETHREAD     PollThreadObj;
 
@@ -1085,6 +1088,15 @@ SmcsPollThreadProc(PVOID StartContext)
     interval.QuadPart = -10000000LL; /* 1000 ms relative */
 
     for (;;) {
+        if (InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) != 0) {
+            /* Pause 1 Hz SMC sensor polling while display is off (allows S2R and avoids
+             * bouncing APPLE_SOC_ROLE_SMC; wakes immediately when DisplayOff clears). */
+            PVOID events[2] = { &ctx->StopEvent, &ctx->DisplayEvent };
+            if (KeWaitForMultipleObjects(2, events, WaitAny, Executive,
+                                         KernelMode, FALSE, NULL, NULL) == STATUS_WAIT_0)
+                break;
+            continue;
+        }
         SmcsPollOnce(ctx);
         if (KeWaitForSingleObject(&ctx->StopEvent, Executive, KernelMode, FALSE, &interval) == STATUS_SUCCESS)
             break;
@@ -1177,6 +1189,26 @@ SmcsEvtIoDeviceControl(
 
 /* ------------------------------------------------- WDF PnP / Power -------- */
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kSmcsConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u, { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+SmcsDisplayCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context)
+{
+    PSMCS_CONTEXT ctx = (PSMCS_CONTEXT)Context;
+    LONG off;
+
+    if (ctx == NULL || Value == NULL || ValueLength < sizeof(ULONG) ||
+        !IsEqualGUID(SettingGuid, &kSmcsConsoleDisplayState))
+        return STATUS_SUCCESS;
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    if (InterlockedExchange(&ctx->DisplayOff, off) != off)
+        KeSetEvent(&ctx->DisplayEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 SmcsEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
@@ -1196,10 +1228,17 @@ SmcsEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
                  (ULONG)status);
     }
 
+    InterlockedExchange(&ctx->DisplayOff, 0);
     status = SmcsStartPolling(ctx);
     if (!NT_SUCCESS(status)) {
         SMCS_LOG(DPFLTR_ERROR_LEVEL, "poll thread failed (%08lX)\n", (ULONG)status);
         return status;
+    }
+    if (ctx->DisplayCbHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device), &kSmcsConsoleDisplayState,
+                SmcsDisplayCallback, ctx, &ctx->DisplayCbHandle)))
+            ctx->DisplayCbHandle = NULL;
     }
     return STATUS_SUCCESS;
 }
@@ -1210,6 +1249,11 @@ SmcsEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     PSMCS_CONTEXT ctx = SmcsGetContext(Device);
     UNREFERENCED_PARAMETER(TargetState);
 
+    if (ctx->DisplayCbHandle != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(ctx->DisplayCbHandle);
+        ctx->DisplayCbHandle = NULL;
+    }
+    InterlockedExchange(&ctx->DisplayOff, 0);
     SmcsStopPolling(ctx);
     return STATUS_SUCCESS;
 }
@@ -1219,6 +1263,11 @@ SmcsEvtSelfManagedIoCleanup(WDFDEVICE Device)
 {
     PSMCS_CONTEXT ctx = SmcsGetContext(Device);
 
+    if (ctx->DisplayCbHandle != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(ctx->DisplayCbHandle);
+        ctx->DisplayCbHandle = NULL;
+    }
+    InterlockedExchange(&ctx->DisplayOff, 0);
     SmcsStopPolling(ctx);
     SmcsDeregisterOpRegion(ctx);
     if (ctx->Vhf != NULL) {
@@ -1258,6 +1307,7 @@ SmcsEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
     KeInitializeEvent(&ctx->StopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&ctx->DisplayEvent, SynchronizationEvent, FALSE);
 
     status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->StateLock);
     if (!NT_SUCCESS(status))
