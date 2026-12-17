@@ -695,15 +695,15 @@ int agxw_g17_boot_run(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops
                       const struct agxw_g17_boot_config *config);
 
 /* After a wake that may have cut the GPU's power (hibernation): whether this
- * running session is gone, read from what a cold boot leaves behind. The
- * caller holds every runtime user out. Never writes; reads no register of an
- * unpowered block. Answers AGXW_G17_POWER_KEPT for a session that is not
- * running, and for the firmware families with a boot of their own. */
+ * running session is gone, read from the boot loader's pages, which a restored
+ * system image does not bring back. The caller holds every runtime user out.
+ * Touches no register: an idle GPU's power word reads like a cold one's.
+ * Answers AGXW_G17_POWER_KEPT for a session that is not running, and for the
+ * firmware families with a boot of their own. A SoC sleep keeps those pages;
+ * agxw_g17_boot_soc_release() is what follows one. */
 #define AGXW_G17_POWER_KEPT 0u
 #define AGXW_G17_POWER_LOST_HANDOFF 1u /* the handoff page is not this session's */
 #define AGXW_G17_POWER_LOST_ROOT 2u    /* nor is the kernel's TTBAT slot */
-#define AGXW_G17_POWER_LOST_DOMAIN 3u  /* GFX is not powered */
-#define AGXW_G17_POWER_LOST_CPU 4u     /* GFX is powered, a coprocessor was never started */
 uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *boot);
 /* The complete startup again, only after agxw_g17_boot_power_lost() says so
  * (refused otherwise). Everything the old session owned is forgotten: no

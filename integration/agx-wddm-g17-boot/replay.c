@@ -570,7 +570,7 @@ static void fw_receive(int r, uint8_t ep, uint64_t msg)
 /* ---- Platform callbacks --------------------------------------------------------------- */
 
 /* Stopped-register list (items 48-50): legal only once both CPUs stopped. */
-static unsigned long mmio_writes, stopped_reads, live_reads;
+static unsigned long mmio_reads, mmio_writes, stopped_reads, live_reads;
 static int both_stopped(void)
 {
     return !(m.cpu[0] & 0x30) && !(m.cpu[1] & 0x30) && !m.k.cpu_busy_after_stop;
@@ -615,6 +615,7 @@ static unsigned long gpc_reads;
 static uint32_t mmio_read32(void *c, uint32_t w, uint32_t off)
 {
     (void)c;
+    mmio_reads++;
     if (w == AGXW_G17_WINDOW_SGX && stopped_offset(off, 32))
         return (uint32_t)stopped_value(off, 32);
     /* Items 59-61: the GPC perf-state words, only while powered and running. */
@@ -747,6 +748,7 @@ static uint64_t mmio_read64(void *c, uint32_t w, uint32_t off)
     int r = w == AGXW_G17_WINDOW_GFX ? 0 : 1;
     struct queue *q = &m.i2a[r];
     (void)c;
+    mmio_reads++;
     if (w == AGXW_G17_WINDOW_SGX && stopped_offset(off, 64))
         return stopped_value(off, 64);
     if (w == AGXW_G17_WINDOW_SGX || q->count == 0 || (off != 0x8830 && off != 0x8838))
@@ -1047,7 +1049,7 @@ static void cold_restart_cases(void)
 {
     static struct agxw_g17_boot before;
     struct knobs k = {0};
-    unsigned long w0;
+    unsigned long w0, r0;
     uint64_t word;
     uint32_t saved;
     int s;
@@ -1056,6 +1058,7 @@ static void cold_restart_cases(void)
     run_case(&k, &s, NULL);
     check(s == 0 && boot->running, "cold restart: the first start runs (status %d)", s);
     w0 = mmio_writes;
+    r0 = mmio_reads;
     before = *boot;
     check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT &&
               agxw_g17_boot_run_cold(boot, &last_ops, &last_cfg) == AGXW_G17_BOOT_ERR_STATE &&
@@ -1074,20 +1077,21 @@ static void cold_restart_cases(void)
               (unsigned)(o / 8));
         st64(m.ttbs, o, word);
     }
+    /* What an idle GPU's power word reads, and the words of a GPU without power:
+     * none of it is a loss, and none of it is read. */
     saved = m.pwr[1];
-    m.pwr[1] = 0;
-    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_LOST_DOMAIN && m.violations == 0,
-          "R2, R3: GFX off: seen without a coprocessor read");
-    m.pwr[1] = saved;
-    for (int r = 0; r < 2; r++)
+    for (size_t i = 0; i < 3; i++)
     {
-        saved = m.cpu[r];
-        m.cpu[r] = 0;
-        check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_LOST_CPU, "R2: role %d never started", r);
-        m.cpu[r] = saved;
+        static const uint32_t idle[3] = {0x0f002300u, 0x0f002244u, 0u};
+        m.pwr[1] = idle[i];
+        check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT &&
+                  agxw_g17_boot_run_cold(boot, &last_ops, &last_cfg) == AGXW_G17_BOOT_ERR_STATE,
+              "R6: a GFX word of %08x is not a loss", idle[i]);
     }
-    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT && mmio_writes == w0 && m.violations == 0,
-          "R3: the probe wrote nothing and every sign put back reads as kept");
+    m.pwr[1] = saved;
+    check(agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT && mmio_writes == w0 && mmio_reads == r0 &&
+              m.violations == 0,
+          "R3: the probe touched no register and every sign put back reads as kept");
 
     new_boot();
     memset((void *)(uintptr_t)last_cfg.lower_root.cpu_cookie, 0, PAGE); /* the KMD hands over a clean root */
@@ -1391,6 +1395,12 @@ static void timed_cases(void)
     }
 }
 
+static int result(void)
+{
+    printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     struct knobs ok = {0};
@@ -1398,9 +1408,14 @@ int main(int argc, char **argv)
     FILE *f;
     int s;
 
-    if (argc != 2)
+    if (argc != 2 && (argc != 3 || strcmp(argv[2], "power")))
         return 2;
     boot = calloc(1, sizeof(*boot));
+    if (argc == 3) /* only the sections about a power loss, for their mutants */
+    {
+        cold_restart_cases();
+        return result();
+    }
 
     /* Stage B (E, count mode): the happy path with one tick per sleep or stall
      * call, as every receipt before stage B. run.py compares the transcript
@@ -1682,7 +1697,6 @@ int main(int argc, char **argv)
 
     cold_restart_cases();
 
-    printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
-    return failures ? 1 : 0;
+    return result();
 }
 #endif /* AGXW_G17_BOOT_MODEL_ONLY */

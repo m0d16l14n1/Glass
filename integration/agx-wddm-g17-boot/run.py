@@ -21,6 +21,8 @@ PINNED_TRACE_V1_SHA256 = "853749f413947dc4f7ce7c0ae8b9f916e9589e6d07f307f6ad0e2d
 TRACE_V1_SIZE = 784
 TRACE_V2_SIZE = 1024
 TRACE_V3_SIZE = 1184  # stage B group 3: + struct agxw_kmd_wait_record
+# Mutants of the code after a power loss: replayed with those sections alone.
+POWER_MUTANTS = {"idle-domain-is-a-loss", "upper-root-not-seen"}
 TIMESTAMP_OFFSET = 216  # offsetof(struct agxw_g17_boot_trace, timestamp), uint64
 
 
@@ -159,7 +161,13 @@ def main():
              "    if (hz != UINT64_C(24000000) || hz % 1000000u != 0u",
              "1 GHz (boot 160): admitted and RUNNING"),
             ("deadline-24mhz-constant", "now - start >= (uint64_t)deadline_us * b->ticks_per_us",
-             "now - start >= (uint64_t)deadline_us * 24u", "expires at")]:
+             "now - start >= (uint64_t)deadline_us * 24u", "expires at"),
+            ("idle-domain-is-a-loss", "        return AGXW_G17_POWER_LOST_ROOT;\n",
+             "        return AGXW_G17_POWER_LOST_ROOT;\n"
+             "    if (PS_ACTUAL(sgx_read(b, PMGR_GFX)) != PS_ACTIVE)\n"
+             "        return AGXW_G17_POWER_LOST_ROOT;\n", "R6: a GFX word"),
+            ("upper-root-not-seen", "ld64(g[AGXW_G17_REGION_TTBS].cpu, 8) != (b->trace.upper_root | TTB_VALID)",
+             "0", "R2: a new TTBAT root 1")]:
             assert boot_c.count(old) == 1, name
             d = out / ("mutant-" + name)
             d.mkdir()
@@ -167,7 +175,9 @@ def main():
             mb = [str(x) if x != core / "agxw_agx3_boot.c" else str(d / "agxw_agx3_boot.c") for x in build]
             mb[mb.index("-o") + 1] = str(d / "replay")
             assert run(mb, "mutant-" + name + "-build.log") == 0, "mutant build " + name
-            mrc = run([d / "replay", d], "mutant-" + name + ".log", timeout=900)
+            # A power-loss mutant needs only those sections (seconds, not the whole replay).
+            section = ["power"] if name in POWER_MUTANTS else []
+            mrc = run([d / "replay", d, *section], "mutant-" + name + ".log", timeout=900)
             mlog = (out / ("mutant-" + name + ".log")).read_text()
             fails = [l for l in mlog.splitlines() if l.startswith("FAIL") and witness in l]
             killed = mrc != 0 and bool(fails)

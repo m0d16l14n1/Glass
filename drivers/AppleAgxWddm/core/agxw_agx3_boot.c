@@ -2777,7 +2777,6 @@ int agxw_g17_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
 uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *b)
 {
     const struct agxw_g17_memory_region *g;
-    uint32_t role;
 
     if (b == NULL || b->config.is_g15c != 0u || b->config.is_g14_v27_2 != 0u ||
         b->config.is_g18g != 0u || b->config.is_g16x != 0u)
@@ -2785,20 +2784,15 @@ uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *b)
     if (!b->attempted || !b->running || b->faulted || b->powered_off)
         return AGXW_G17_POWER_KEPT;
     g = b->config.regions;
-    /* Memory first: these pages are the boot loader's, so a restored system
-     * image does not bring this session's words back. No register is read. */
+    /* Memory only: these pages are the boot loader's, so a restored system
+     * image does not bring this session's words back. The registers cannot
+     * tell: an idle GPU gates its domain off and reads as a cold one does, and
+     * a coprocessor register read below full power stalls the bus. */
     if (ld64(g[AGXW_G17_REGION_HANDOFF].cpu, 0) != HANDOFF_MAGIC_AP)
         return AGXW_G17_POWER_LOST_HANDOFF;
     if (ld64(g[AGXW_G17_REGION_TTBS].cpu, 0) != (b->trace.lower_root | TTB_VALID) ||
         ld64(g[AGXW_G17_REGION_TTBS].cpu, 8) != (b->trace.upper_root | TTB_VALID))
         return AGXW_G17_POWER_LOST_ROOT;
-    /* The PS words read in any state; the ASC ones only with GFX powered,
-     * which running firmware always keeps. */
-    if (PS_ACTUAL(sgx_read(b, PMGR_GFX)) != PS_ACTIVE)
-        return AGXW_G17_POWER_LOST_DOMAIN;
-    for (role = 0; role < AGXW_G17_ROLES; role++)
-        if ((hw_read32(b, b->roles[role].window, CPU_CONTROL) & 0x30u) == 0u)
-            return AGXW_G17_POWER_LOST_CPU;
     return AGXW_G17_POWER_KEPT;
 }
 

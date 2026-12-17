@@ -154,10 +154,14 @@ boot loader's pages are those of a new boot. Failure modes the replay covers:
 R1. Firmware that still runs is started a second time: a kept session answers
     KEPT and the cold start is refused before any MMIO write.
 R2. The loss is missed because only part of the state changed: each sign on
-    its own (handoff page, TTBAT roots, GFX domain, coprocessor control).
-R3. The probe itself does harm: it never writes, and reads no coprocessor
-    register while GFX is unpowered (an abort on hardware).
+    its own (handoff page, either TTBAT root).
+R3. The probe itself does harm: it touches no register, so it cannot stall the
+    bus on a gated block or race the firmware.
 R4. The second start depends on what the first left in the boot record: from
     the same cold hardware it ends in RUNNING with the same messages.
 R5. A cold start that fails, or a faulted session, is taken for running or
     tried again: it stays closed.
+R6. An idle GPU is taken for a lost one. The GFX domain gates itself between
+    frames: J815 reads actual 0 with the boot's own word (0x0f002300), or 4
+    (0x244). Neither says the firmware is gone, so no register state on its
+    own is a loss, and starting the GPU again there is refused.
