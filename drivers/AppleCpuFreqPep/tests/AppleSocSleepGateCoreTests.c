@@ -169,7 +169,8 @@ test_required_from_adt(void)
     CHECK(AppleSocSleepGateRequired(~0ull) == APPLE_SOC_ROLE_ALL);
     setup(~0ull);
     CHECK(gate.Required == APPLE_SOC_ROLE_ALL);
-    CHECK(gate.Version == APPLE_SOC_SLEEP_GATE_VERSION);
+    CHECK(gate.Version == APPLE_SOC_SLEEP_GATE_VERSION && APPLE_SOC_SLEEP_GATE_VERSION == 2u);
+    CHECK(gate.SmcBuffer == NULL); /* 22: the PEP sets it, as the other functions */
     CHECK(gate.Size == sizeof(APPLE_SOC_SLEEP_GATE));
 }
 

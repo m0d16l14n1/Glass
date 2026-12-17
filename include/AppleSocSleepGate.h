@@ -45,6 +45,13 @@
  *     a kept generation from before the image never equals one after it: cold. The PEP's stale
  *     Sent or EpochActive only hold op 4 back (Aura has no epoch, refuses op 4 anyway) until the
  *     display comes on and the epoch ends; the next epoch starts clean (4).
+ * 21. A driver and a PEP built for different gates (version 1 had no SmcBuffer). A member binds
+ *     only a gate of its own version and at least its size; otherwise it has no gate (9) and the
+ *     driver runs as before. Its role then never votes, so the SoC never sleeps (2).
+ * 22. The SMC owner's buffer (AURASTBY op 7). Aura sends the SMC's stop and wake on the owner's
+ *     session itself, so it needs the buffer the SMC gave that session. SmcBuffer registers it
+ *     (0 takes it back) and returns Aura's word; 0, or bit 63 clear, means Aura holds no buffer
+ *     and refuses the SoC sleep. AppleSmcGpioCore.h has the owner's side.
  *
  * The protocol, all at PASSIVE_LEVEL except the vote helpers:
  *  - The PEP creates \Callback\AppleSocSleepGate, registers on it, and notifies
@@ -60,7 +67,7 @@
 #include <stdint.h>
 
 #define APPLE_SOC_SLEEP_GATE_CALLBACK_NAME L"\\Callback\\AppleSocSleepGate"
-#define APPLE_SOC_SLEEP_GATE_VERSION       1u
+#define APPLE_SOC_SLEEP_GATE_VERSION       2u
 
 /* Argument1 of ExNotifyCallback; Argument2 is the gate (ANNOUNCE, QUERY) or APPLE_SOC_SLEEP_GATE ** (HELLO). */
 #define APPLE_SOC_SLEEP_GATE_ANNOUNCE ((void *)(uintptr_t)0x47415445u) /* "GATE" */
@@ -76,7 +83,7 @@ enum apple_soc_sleep_role {
     APPLE_SOC_ROLE_ANS = 0,  /* "ans":     AppleNvme */
     APPLE_SOC_ROLE_MTP,      /* "mtp":     AppleMtpHid */
     APPLE_SOC_ROLE_AOP,      /* "aop":     AppleAopBus */
-    APPLE_SOC_ROLE_SMC,      /* "smc":     AppleSmc */
+    APPLE_SOC_ROLE_SMC,      /* "smc":     AppleSmcGpio */
     APPLE_SOC_ROLE_SEP,      /* "sep":     the SEP owner */
     APPLE_SOC_ROLE_DCP,      /* "dcp":     AppleDcp */
     APPLE_SOC_ROLE_DCPEXT0,  /* "dcpext0": the external display owner */
@@ -111,6 +118,8 @@ struct apple_soc_sleep_gate {
     void (*Revoke)(APPLE_SOC_SLEEP_GATE *Gate);
     /* 10: the op 6 word; any IRQL. */
     uint64_t (*Generation)(APPLE_SOC_SLEEP_GATE *Gate);
+    /* 22: op 7, the SMC owner's buffer (0: none); returns Aura's word. Any IRQL. */
+    uint64_t (*SmcBuffer)(APPLE_SOC_SLEEP_GATE *Gate, uint64_t Pa);
     /* The PEP's own state below; drivers do not touch it. */
     uint64_t Required;           /* 3 */
     volatile uint32_t EpochActive;

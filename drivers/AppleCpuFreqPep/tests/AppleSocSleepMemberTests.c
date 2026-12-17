@@ -594,6 +594,22 @@ test_bind_once(void)
     AppleSocSleepMemberInit(&members[APPLE_SOC_ROLE_ANS], APPLE_SOC_ROLE_ANS);
     AppleSocSleepMemberQuery(&members[APPLE_SOC_ROLE_ANS], &other);
     CHECK(members[APPLE_SOC_ROLE_ANS].Gate == NULL);
+    /* 21: a version 1 PEP (no SmcBuffer), even one whose size happened to fit. */
+    AppleSocSleepGateInit(&other, APPLE_SOC_ROLE_ALL);
+    other.Evaluate = gate_evaluate;
+    other.Revoke = gate_revoke;
+    other.Generation = gate_generation;
+    other.Version = 1u;
+    AppleSocSleepMemberQuery(&members[APPLE_SOC_ROLE_ANS], &other);
+    CHECK(members[APPLE_SOC_ROLE_ANS].Gate == NULL);
+    /* 21: this version, but smaller than the member knows it. */
+    other.Version = APPLE_SOC_SLEEP_GATE_VERSION;
+    other.Size = (uint32_t)sizeof(other) - 8u;
+    AppleSocSleepMemberQuery(&members[APPLE_SOC_ROLE_ANS], &other);
+    CHECK(members[APPLE_SOC_ROLE_ANS].Gate == NULL);
+    other.Size = (uint32_t)sizeof(other);
+    AppleSocSleepMemberQuery(&members[APPLE_SOC_ROLE_ANS], &other);
+    CHECK(members[APPLE_SOC_ROLE_ANS].Gate == &other);
 }
 
 int

@@ -32,6 +32,7 @@
 #define HV_STANDBY_CTL_QUERY        0ULL
 #define HV_STANDBY_CTL_ENTER        1ULL
 #define HV_STANDBY_CTL_EXIT         2ULL
+#define HV_STANDBY_CTL_SOC_SMC_BUFFER 7ULL /* x2: the SMC owner's buffer, 0 = none */
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */
 #define HV_DEEP_WFI_ENTER           1ULL
 
@@ -166,6 +167,23 @@ AuraStandbyCtl(ULONGLONG Op)
     return x0;
 #else
     UNREFERENCED_PARAMETER(Op);
+    return 0ULL;
+#endif
+}
+
+/* AURASTBY with an argument in x2 (op 7). An Aura without the op answers 0. */
+static ULONGLONG
+AuraStandbyCtl2(ULONGLONG Op, ULONGLONG Arg)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    register ULONGLONG x0 __asm__("x0") = HV_STANDBY_CTL_MAGIC;
+    register ULONGLONG x1 __asm__("x1") = Op;
+    register ULONGLONG x2 __asm__("x2") = Arg;
+    __asm__ __volatile__("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    return x0;
+#else
+    UNREFERENCED_PARAMETER(Op);
+    UNREFERENCED_PARAMETER(Arg);
     return 0ULL;
 #endif
 }
@@ -1298,6 +1316,14 @@ SocGateGeneration(APPLE_SOC_SLEEP_GATE *Gate)
     return AppleSocSleepGateGenerationWith(Gate, SocGateHvc, NULL);
 }
 
+/* Gate failure mode 22: the SMC owner's buffer, passed through; Aura checks it. Any IRQL. */
+static uint64_t
+SocGateSmcBuffer(APPLE_SOC_SLEEP_GATE *Gate, uint64_t Pa)
+{
+    UNREFERENCED_PARAMETER(Gate);
+    return (uint64_t)AuraStandbyCtl2(HV_STANDBY_CTL_SOC_SMC_BUFFER, (ULONGLONG)Pa);
+}
+
 static int
 SocGateAdtCallback(const char *const *Path, const uint32_t *PathLen, uint32_t Depth,
                    const char *PropName, const uint8_t *PropVal, uint32_t PropSize,
@@ -1368,6 +1394,7 @@ SocGatePublish(VOID)
     gSocGate.Evaluate = SocGateEvaluate;
     gSocGate.Revoke = SocGateRevoke;
     gSocGate.Generation = SocGateGeneration;
+    gSocGate.SmcBuffer = SocGateSmcBuffer;
     (VOID)SocGateGeneration(&gSocGate);
 
     RtlInitUnicodeString(&name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
