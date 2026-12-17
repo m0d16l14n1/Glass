@@ -74,6 +74,7 @@
 
 /* CSTS fields (nvme.c:25-30). */
 #define NTASI_ANS_CSTS_RDY         (1u << 0)
+#define NTASI_ANS_CSTS_CFS         (1u << 1) /* controller fatal status */
 #define NTASI_ANS_CSTS_SHST_SHIFT  2u
 #define NTASI_ANS_CSTS_SHST_MASK   (0x3u << NTASI_ANS_CSTS_SHST_SHIFT) /* GENMASK(3,2) */
 #define NTASI_ANS_CSTS_SHST_NORMAL 0u

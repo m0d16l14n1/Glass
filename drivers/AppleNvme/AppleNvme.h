@@ -9,6 +9,7 @@
 #include "AppleNvmeControllerCore.h"
 #include "AppleNvmePrpCore.h"
 #include "AppleNvmeScsiPolicyCore.h"
+#include "AppleNvmeSleepCore.h"
 #include "AppleNvmeTelemetry.h"
 #include "../AppleDart/AppleSartRuntimeCore.h"
 #include "../AppleRtkit/AppleRtkitRuntimeCore.h"
@@ -473,6 +474,18 @@ typedef struct _APPLE_NVME_ADAPTER {
     BOOLEAN HasIdentifyController;
     BOOLEAN HasIdentifyNamespace;
     BOOLEAN HasSmartLog;
+    /*
+     * The SoC sleep (AppleNvmeSleepCore.h, include/AppleSocSleepGate.h): off unless the service
+     * key's Parameters\SocSleep is 1 and a gate is bound. Parked: HardwareReady is FALSE, the
+     * controller is shut down with CC.EN kept and RTKit runs for Aura's last check.
+     */
+    BOOLEAN SleepParked;
+    BOOLEAN SleepForbidReset; /* the RTKIT return: never the ps_ans2 reset (R3) */
+    ULONG SleepParks;
+    ULONG SleepReturns;
+    ULONG SleepRefusals;
+    LONG SleepLastStatus;
+    struct ntasi_ans_sleep Sleep;
 } APPLE_NVME_ADAPTER, *PAPPLE_NVME_ADAPTER;
 
 DRIVER_INITIALIZE DriverEntry;

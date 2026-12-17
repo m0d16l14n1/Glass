@@ -248,3 +248,83 @@ int ntasi_sart_runtime_close_all(struct ntasi_sart_runtime *runtime,
     return armed == 0 ? NTASI_SART_RUNTIME_OK
                       : NTASI_SART_RUNTIME_ERR_NOT_CLEARED;
 }
+
+static bool same_entry(const struct ntasi_sart_params *params,
+                       const struct ntasi_sart_entry_values *left,
+                       const struct ntasi_sart_entry_values *right)
+{
+    return left->config == right->config && left->paddr == right->paddr &&
+           (!has_size_reg(params) || left->size == right->size);
+}
+
+int ntasi_sart_runtime_save(struct ntasi_sart_runtime *runtime, uint16_t mask,
+                            struct ntasi_sart_saved *saved)
+{
+    unsigned int entry;
+
+    if (runtime == NULL || runtime->params == NULL || saved == NULL)
+        return NTASI_SART_RUNTIME_ERR_ARGUMENT;
+    *saved = (struct ntasi_sart_saved){.mask = mask};
+    for (entry = 0; entry < NTASI_SART_MAX_ENTRIES; ++entry)
+        if ((mask & entry_bit(entry)) != 0)
+            saved->entries[entry] = read_entry(runtime, entry);
+    return NTASI_SART_RUNTIME_OK;
+}
+
+int ntasi_sart_runtime_replay(struct ntasi_sart_runtime *runtime,
+                              const struct ntasi_sart_saved *saved,
+                              uint32_t *written)
+{
+    uint16_t stale = 0;
+    unsigned int entry;
+    uint32_t count = 0;
+
+    if (written != NULL)
+        *written = 0;
+    if (runtime == NULL || runtime->params == NULL || saved == NULL)
+        return NTASI_SART_RUNTIME_ERR_ARGUMENT;
+
+    /* Check every slot before writing any (R4). */
+    for (entry = 0; entry < NTASI_SART_MAX_ENTRIES; ++entry) {
+        struct ntasi_sart_entry_values live;
+        uint64_t paddr;
+        uint64_t size;
+        uint8_t flags;
+
+        if ((saved->mask & entry_bit(entry)) == 0)
+            continue;
+        live = read_entry(runtime, entry);
+        if (same_entry(runtime->params, &live, &saved->entries[entry]))
+            continue;
+        if (ntasi_sart_entry_decode(runtime->params, &live, &flags, &paddr,
+                                    &size) != NTASI_SART_OK ||
+            flags != 0)
+            return NTASI_SART_RUNTIME_ERR_CONFLICT;
+        stale |= entry_bit(entry);
+    }
+
+    /* The driver's own grants go before the saved ones come back (R6, R7). */
+    ntasi_sart_runtime_clear_owned(runtime);
+
+    for (entry = 0; entry < NTASI_SART_MAX_ENTRIES; ++entry) {
+        const struct ntasi_sart_entry_values *values = &saved->entries[entry];
+
+        if ((stale & entry_bit(entry)) == 0)
+            continue;
+        runtime->ops.write32(runtime->opaque,
+                             paddr_offset(runtime->params, entry),
+                             values->paddr);
+        if (has_size_reg(runtime->params))
+            runtime->ops.write32(runtime->opaque,
+                                 size_offset(runtime->params, entry),
+                                 values->size);
+        barrier(runtime);
+        runtime->ops.write32(runtime->opaque, NTASI_SART_CONFIG_OFFSET(entry),
+                             values->config);
+        barrier(runtime);
+        count++;
+    }
+    if (written != NULL)
+        *written = count;
+    return NTASI_SART_RUNTIME_OK;
+}

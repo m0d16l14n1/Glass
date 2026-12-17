@@ -11,6 +11,8 @@ enum ntasi_sart_runtime_result {
     NTASI_SART_RUNTIME_ERR_NOT_FOUND = -22,
     /* At least one entry still read back armed after being cleared. */
     NTASI_SART_RUNTIME_ERR_NOT_CLEARED = -23,
+    /* A saved entry's slot holds a different armed entry (replay). */
+    NTASI_SART_RUNTIME_ERR_CONFLICT = -24,
 };
 
 struct ntasi_sart_runtime_ops {
@@ -88,5 +90,24 @@ int ntasi_sart_runtime_close_all(struct ntasi_sart_runtime *runtime,
 int ntasi_sart_runtime_read(struct ntasi_sart_runtime *runtime,
                             unsigned int entry, uint8_t *flags,
                             uint64_t *paddr, uint64_t *size);
+
+/*
+ * Entries a SoC sleep may lose, as their raw register words (AppleNvmeSleepCore.h R4-R6).
+ * save reads the entries in `mask`. replay first checks every saved slot: one that reads armed
+ * with another entry gives ERR_CONFLICT before anything is written. It then revokes this
+ * runtime's own grants (clear_owned) and writes back each saved entry whose slot reads
+ * different, address and size before the flags, counting the entries written. Call it only
+ * with the coprocessor halted.
+ */
+struct ntasi_sart_saved {
+    uint16_t mask;
+    struct ntasi_sart_entry_values entries[NTASI_SART_MAX_ENTRIES];
+};
+
+int ntasi_sart_runtime_save(struct ntasi_sart_runtime *runtime, uint16_t mask,
+                            struct ntasi_sart_saved *saved);
+int ntasi_sart_runtime_replay(struct ntasi_sart_runtime *runtime,
+                              const struct ntasi_sart_saved *saved,
+                              uint32_t *written);
 
 #endif

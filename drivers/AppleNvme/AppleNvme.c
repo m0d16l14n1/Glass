@@ -16,6 +16,7 @@
 
 #include "AppleNvme.h"
 #include "AppleNvmeTelemetry.h"
+#include "../../include/AppleSocSleepGate.h"
 
 #include <ntddstor.h>
 #include <ntddscsi.h>
@@ -1175,6 +1176,13 @@ C_ASSERT(NTASI_RTKIT_CPU_STATUS_TRACE_SLOTS ==
  */
 static WCHAR AppleNvmeServiceKeyPath[256];
 static USHORT AppleNvmeServiceKeyLength;
+
+/* The SoC sleep gate's ANS role: one adapter per image, the boot-start service never unloads
+ * once an adapter started (the gate opens only then). */
+static ULONG AppleNvmeSocSleep;
+static APPLE_SOC_SLEEP_MEMBER AppleNvmeMember;
+static PCALLBACK_OBJECT AppleNvmeGateObject;
+static PVOID AppleNvmeGateRegistration;
 
 static void
 InitStartTelemetry(
@@ -2997,8 +3005,10 @@ StartHardware(
      * ASC-cold-stop therefore now runs ONLY as part of the reset bracket, and
      * only when a reset is actually available to undo it.
      */
+    /* SleepForbidReset: the return from a SoC sleep never resets ps_ans2 (SErrors on T8142). */
     ans2ResetAvailable =
-        (BOOLEAN)(ProfileUsesPmgrGates(Adapter->Profile) &&
+        (BOOLEAN)(!Adapter->SleepForbidReset &&
+                  ProfileUsesPmgrGates(Adapter->Profile) &&
                   PmgrResetWordUsable(Adapter, NTASI_ANS_PMGR_DOMAIN_ANS2));
     /*
      * PmgrResetWordUsable() is an AND of two independent facts, and when it
@@ -3661,6 +3671,232 @@ StopHardware(
     }
     KeMemoryBarrier();
     return success;
+}
+
+/*
+ * THE SOC SLEEP (AppleNvmeSleepCore.h, include/AppleSocSleepGate.h).
+ *
+ * A runtime D3 (SRB_FUNCTION_POWER with no system power action) parks the controller the way
+ * Linux's T8142 suspend does: flush, shutdown notification with SHN = 3 and CC.EN kept, RTKit
+ * left running, SART left open. Then the ANS role votes; Aura checks the controller, idles the
+ * firmware and sleeps the SoC. D0 comes back on the path the run bit names (R2/R3). Every other
+ * stop (shutdown, hibernation, adapter stop) keeps the full StopHardware, and drops a park first
+ * (R8). Off unless Parameters\SocSleep = 1 and the PEP's gate is bound.
+ */
+static bool
+SleepCpuRunning(void *Opaque)
+{
+    PAPPLE_NVME_ADAPTER adapter = Opaque;
+
+    return ntasi_asc_cpu_running(&adapter->Asc);
+}
+
+static bool
+SleepMailboxEmpty(void *Opaque)
+{
+    PAPPLE_NVME_ADAPTER adapter = Opaque;
+
+    return !ntasi_asc_can_receive(&adapter->Asc);
+}
+
+static const struct ntasi_ans_sleep_ops AppleNvmeSleepOps = {
+    .cpu_running = SleepCpuRunning,
+    .mailbox_empty = SleepMailboxEmpty,
+    .service = NvmeService,
+};
+
+static VOID
+AppleNvmeGateCallback(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    UNREFERENCED_PARAMETER(Context);
+    if (Argument1 != APPLE_SOC_SLEEP_GATE_ANNOUNCE &&
+        Argument1 != APPLE_SOC_SLEEP_GATE_QUERY)
+        return;
+    AppleSocSleepMemberQuery(&AppleNvmeMember, Argument2);
+}
+
+/* PASSIVE_LEVEL, once an adapter started: from then on the image stays loaded. */
+static VOID
+AppleNvmeGateOpen(VOID)
+{
+    APPLE_SOC_SLEEP_GATE *gate = NULL;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name;
+
+    if (AppleNvmeSocSleep == 0 || AppleNvmeGateRegistration != NULL)
+        return;
+    RtlInitUnicodeString(&name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+    InitializeObjectAttributes(
+        &oa, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
+        NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&AppleNvmeGateObject, &oa, TRUE, TRUE))) {
+        AppleNvmeGateObject = NULL;
+        return;
+    }
+    AppleNvmeGateRegistration = ExRegisterCallback(
+        AppleNvmeGateObject, AppleNvmeGateCallback, NULL);
+    if (AppleNvmeGateRegistration == NULL) {
+        ObDereferenceObject(AppleNvmeGateObject);
+        AppleNvmeGateObject = NULL;
+        return;
+    }
+    ExNotifyCallback(AppleNvmeGateObject, APPLE_SOC_SLEEP_GATE_HELLO, &gate);
+    if (gate != NULL)
+        AppleSocSleepMemberQuery(&AppleNvmeMember, gate);
+    ANS_LOG("SoC sleep: ANS role on, gate %s\n",
+            AppleNvmeMember.Gate != NULL ? "bound" : "not yet published");
+}
+
+/* P1-P9. TRUE: parked and voted. FALSE: the caller stops in full. */
+static BOOLEAN
+ParkForSocSleep(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    int status;
+
+    if (AppleNvmeSocSleep == 0 || AppleNvmeMember.Gate == NULL ||
+        Adapter->DumpMode != 0 || Adapter->CrashDumpMode || Adapter->Fatal ||
+        Adapter->Stopping || !Adapter->HardwareReady)
+        return FALSE;
+    Adapter->HardwareReady = FALSE;
+    /* P1: nothing in flight, everything written. */
+    if (!DrainAsyncIo(Adapter, TRUE)) {
+        Adapter->SleepRefusals++;
+        ANS_LOG("SoC sleep: park refused, async I/O did not drain\n");
+        return FALSE;
+    }
+    if (!Adapter->ScsiPolicy.read_only &&
+        ntasi_ans_block_flush(&Adapter->BlockDevice) != NTASI_ANS_BLOCK_OK) {
+        Adapter->SleepRefusals++;
+        ANS_LOG("SoC sleep: park refused, flush failed\n");
+        return FALSE;
+    }
+    status = ntasi_ans_sleep_park(&Adapter->Sleep, &Adapter->Controller,
+                                  &Adapter->Sart, &AppleNvmeSleepOps, Adapter,
+                                  APPLE_NVME_POLL_LIMIT);
+    Adapter->SleepLastStatus = status;
+    if (status != NTASI_ANS_SLEEP_OK) {
+        Adapter->SleepRefusals++;
+        ANS_LOG("SoC sleep: park refused %d cc=%08lx csts=%08lx polls=%lu\n",
+                status, (ULONG)Adapter->Sleep.cc, (ULONG)Adapter->Sleep.csts,
+                (ULONG)Adapter->Sleep.polls);
+        return FALSE;
+    }
+    Adapter->SleepParked = TRUE;
+    Adapter->SleepParks++;
+    AppleSocSleepMemberStopped(&AppleNvmeMember);
+    ANS_LOG("SoC sleep: parked #%lu cc=%08lx csts=%08lx polls=%lu sart=%04x\n",
+            Adapter->SleepParks, (ULONG)Adapter->Sleep.cc,
+            (ULONG)Adapter->Sleep.csts, (ULONG)Adapter->Sleep.polls,
+            (unsigned)Adapter->Sleep.sart.mask);
+    return TRUE;
+}
+
+/*
+ * R8: a full stop while parked. The vote goes first. A halted firmware (Aura stopped it) has no
+ * controller or RTKit left to talk to, so the full stop only closes SART.
+ */
+static VOID
+DropSocSleepPark(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    ntasi_ans_sleep_forget(&Adapter->Sleep);
+    Adapter->SleepParked = FALSE;
+    if (!ntasi_asc_cpu_running(&Adapter->Asc)) {
+        Adapter->Controller.enabled = false;
+        Adapter->Rtkit.booted = false;
+    }
+}
+
+static VOID
+LeaveSocSleepPark(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    if (!Adapter->SleepParked)
+        return;
+    (void)AppleSocSleepMemberStarting(&AppleNvmeMember);
+    DropSocSleepPark(Adapter);
+    ANS_LOG("SoC sleep: park dropped for a full stop (firmware %s)\n",
+            ntasi_asc_cpu_running(&Adapter->Asc) ? "running" : "halted");
+}
+
+/* R1-R7: D0 or a restart while parked. */
+static BOOLEAN
+ReturnFromSocSleep(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    static const struct ntasi_ans_controller_ops controllerOps = {
+        .read32 = NvmeRead32,
+        .write32 = NvmeWrite32,
+        .dma_read_barrier = DmaBarrier,
+        .dma_write_barrier = DmaBarrier,
+        .service = NvmeService,
+        .synchronize = NULL,
+    };
+    enum ntasi_ans_sleep_path path = NTASI_ANS_SLEEP_PATH_NONE;
+    BOOLEAN started;
+    int status;
+
+    /* First, before anything touches ANS: the allowance goes. */
+    (void)AppleSocSleepMemberStarting(&AppleNvmeMember);
+    status = ntasi_ans_sleep_return(&Adapter->Sleep, &Adapter->Sart,
+                                    &AppleNvmeSleepOps, Adapter, &path);
+    Adapter->SleepLastStatus = status;
+    Adapter->SleepParked = FALSE;
+    Adapter->SleepReturns++;
+    if (status != NTASI_ANS_SLEEP_OK) {
+        /* R4 and the like: drop the park, stop in full, start without the reset. */
+        ANS_LOG("SoC sleep: return refused %d; full stop and restart\n", status);
+        DropSocSleepPark(Adapter);
+        (void)StopHardware(Adapter);
+        Adapter->SleepForbidReset = TRUE;
+        started = StartHardware(Adapter);
+        Adapter->SleepForbidReset = FALSE;
+        return started;
+    }
+    if (path == NTASI_ANS_SLEEP_PATH_RTKIT) {
+        /*
+         * R3: SART is back; StartHardware takes the cold-no-reset shape from the clear run bit.
+         * It zeroes the RTKit runtime first, so the shared buffers' SART grants go here (as
+         * StopHardware would), or each power-lost sleep would leak their slots.
+         */
+        ANS_LOG("SoC sleep: return RTKIT, %lu SART entries replayed\n",
+                (ULONG)Adapter->Sleep.replayed);
+        ntasi_rtkit_runtime_release_buffers(&Adapter->Rtkit);
+        Adapter->SleepForbidReset = TRUE;
+        started = StartHardware(Adapter);
+        Adapter->SleepForbidReset = FALSE;
+        return started;
+    }
+
+    /* R2: RTKit, SART and the DMA pool stand; the controller start resets the controller. */
+    status = ntasi_ans_controller_start_variant(
+                 &Adapter->Controller, &controllerOps, Adapter->NvmeHw,
+                 Adapter, Adapter->NvmeHw->max_queue_depth,
+                 APPLE_NVME_POLL_LIMIT, &Adapter->AdminMemory,
+                 &Adapter->IoMemory);
+    ANS_LOG("SoC sleep: return CONTROLLER, start=%d\n", status);
+    if (status != NTASI_ANS_CONTROLLER_OK) {
+        (void)StopHardware(Adapter);
+        Adapter->SleepForbidReset = TRUE;
+        started = StartHardware(Adapter);
+        Adapter->SleepForbidReset = FALSE;
+        return started;
+    }
+    Adapter->Controller.ops.synchronize = NvmeSynchronize;
+    InterlockedExchange(&Adapter->AsyncInFlightCount, 0);
+    InterlockedExchange(&Adapter->AsyncCompHead, 0);
+    InterlockedExchange(&Adapter->AsyncCompTail, 0);
+    InterlockedExchange(&Adapter->AsyncCompDraining, 0);
+    Adapter->AsyncFreeMask = (Adapter->AsyncSlotCount >= 64u) ?
+                             -1LL : ((1LL << Adapter->AsyncSlotCount) - 1LL);
+    KeMemoryBarrier();
+    InterlockedExchange(&Adapter->AsyncIoActive, 1);
+    return TRUE;
 }
 
 static BOOLEAN
@@ -4707,6 +4943,7 @@ AppleNvmeHwPassiveInitialize(PVOID DeviceExtension)
      */
     PublishStartTelemetry(adapter, TRUE);
     StorPortNotification(BusChangeDetected, adapter, (UCHAR)0);
+    AppleNvmeGateOpen();
     return TRUE;
 }
 
@@ -5733,17 +5970,38 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         PSCSI_POWER_REQUEST_BLOCK power = (PSCSI_POWER_REQUEST_BLOCK)Srb;
 
         if (power->DevicePowerState == StorPowerDeviceD0) {
-            if (!adapter->HardwareReady && adapter->DumpMode == 0)
+            if (adapter->SleepParked && adapter->DumpMode == 0)
+                adapter->HardwareReady = ReturnFromSocSleep(adapter);
+            else if (!adapter->HardwareReady && adapter->DumpMode == 0)
                 adapter->HardwareReady = StartHardware(adapter);
             power->SrbStatus = adapter->HardwareReady ? SRB_STATUS_SUCCESS :
                                                         SRB_STATUS_ERROR;
         } else if (power->DevicePowerState == StorPowerDeviceD1 ||
                    power->DevicePowerState == StorPowerDeviceD2 ||
                    power->DevicePowerState == StorPowerDeviceD3) {
-            power->SrbStatus = adapter->CrashDumpMode ||
-                               !adapter->HardwareReady ||
-                               StopHardware(adapter) ? SRB_STATUS_SUCCESS :
-                                                       SRB_STATUS_ERROR;
+            BOOLEAN ok = TRUE;
+
+            /*
+             * Which D-states arrive, with which action, is the first thing the hardware
+             * plan reads (the D3 logging experiment): Modern Standby has no PoFx here.
+             */
+            if (adapter->CrashDumpMode) {
+                ok = TRUE;
+            } else if (adapter->SleepParked) {
+                if (power->PowerAction != StorPowerActionNone) {
+                    LeaveSocSleepPark(adapter); /* R8 */
+                    ok = StopHardware(adapter);
+                }
+            } else if (adapter->HardwareReady) {
+                if (power->PowerAction != StorPowerActionNone ||
+                    !ParkForSocSleep(adapter))
+                    ok = StopHardware(adapter);
+            }
+            ANS_LOG("power SRB: D%d action=%d parked=%u ok=%u gate=%u\n",
+                    (int)power->DevicePowerState - (int)StorPowerDeviceD0,
+                    (int)power->PowerAction, (unsigned)adapter->SleepParked,
+                    (unsigned)ok, AppleNvmeMember.Gate != NULL ? 1u : 0u);
+            power->SrbStatus = ok ? SRB_STATUS_SUCCESS : SRB_STATUS_ERROR;
         } else {
             power->SrbStatus = SRB_STATUS_SUCCESS;
         }
@@ -5905,16 +6163,53 @@ AppleNvmeHwAdapterControl(
     case ScsiStopAdapter:
         if (adapter->DumpMode != 0)
             return ScsiAdapterControlUnsuccessful;
+        ANS_LOG("adapter control: stop (parked=%u ready=%u)\n",
+                (unsigned)adapter->SleepParked, (unsigned)adapter->HardwareReady);
+        LeaveSocSleepPark(adapter); /* R8 */
         return StopHardware(adapter) ? ScsiAdapterControlSuccess :
                                        ScsiAdapterControlUnsuccessful;
     case ScsiRestartAdapter:
         if (adapter->DumpMode != 0)
             return ScsiAdapterControlUnsuccessful;
+        ANS_LOG("adapter control: restart (parked=%u)\n",
+                (unsigned)adapter->SleepParked);
+        if (adapter->SleepParked) {
+            adapter->HardwareReady = ReturnFromSocSleep(adapter);
+            return adapter->HardwareReady ? ScsiAdapterControlSuccess :
+                                            ScsiAdapterControlUnsuccessful;
+        }
         return StartHardware(adapter) ? ScsiAdapterControlSuccess :
                                         ScsiAdapterControlUnsuccessful;
     default:
         return ScsiAdapterControlUnsuccessful;
     }
+}
+
+/* Parameters\SocSleep under the service key; 0 when absent or unreadable. PASSIVE_LEVEL. */
+static ULONG
+ReadSocSleep(VOID)
+{
+    RTL_QUERY_REGISTRY_TABLE table[3];
+    ULONG value = 0;
+    ULONG fallback = 0;
+
+    if (AppleNvmeServiceKeyLength == 0)
+        return 0;
+    RtlZeroMemory(table, sizeof(table));
+    table[0].Flags = RTL_QUERY_REGISTRY_SUBKEY;
+    table[0].Name = L"Parameters";
+    table[1].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
+    table[1].Name = L"SocSleep";
+    table[1].EntryContext = &value;
+    table[1].DefaultType =
+        (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
+    table[1].DefaultData = &fallback;
+    table[1].DefaultLength = sizeof(fallback);
+    if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
+                                           AppleNvmeServiceKeyPath, table,
+                                           NULL, NULL)))
+        return 0;
+    return value;
 }
 
 _Use_decl_annotations_
@@ -5948,6 +6243,10 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         AppleNvmeServiceKeyPath[RegistryPath->Length / sizeof(WCHAR)] = L'\0';
         AppleNvmeServiceKeyLength = RegistryPath->Length;
     }
+    AppleSocSleepMemberInit(&AppleNvmeMember, APPLE_SOC_ROLE_ANS);
+    AppleNvmeSocSleep = ReadSocSleep();
+    if (AppleNvmeSocSleep != 0)
+        ANS_LOG("DriverEntry: Parameters\\SocSleep=%lu\n", AppleNvmeSocSleep);
     RtlZeroMemory(&initialization, sizeof(initialization));
     initialization.HwInitializationDataSize = sizeof(initialization);
     initialization.AdapterInterfaceType = InterfaceTypeUndefined;
