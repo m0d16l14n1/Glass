@@ -1010,6 +1010,9 @@ static VOID T8152HandleAfkDoorbell(PNTASI_AOP_T8152_STATE State, UCHAR Ep, ULONG
     if (Ep < 0x20u || (ULONG)(Ep - 0x20u) >= NTASI_T8152_AFK_SLOT_COUNT)
         return;
     slot = &State->AfkSlots[Ep - 0x20u];
+    /* S13: a SLEEP or START answer counts in any state, before the handshake sees it. */
+    if (ntasi_aop_afk_is_sleep_answer(Msg0))
+        State->SleepAnswers |= 1u << (Ep - 0x20u);
     if (!slot->Started)
         return;
 
@@ -1101,8 +1104,13 @@ static BOOLEAN T8152PumpMailboxesOnce(PNTASI_AOP_T8152_STATE State)
         any = TRUE;
         if (ep == 0u) {
             ULONG type = (ULONG)((m0 >> 52) & 0xFFu);
+            uint32_t apState = 0u;
             if (type == 3u)
                 (VOID)T8152MboxSend(&State->Mbox, 0u, (4ULL << 52));
+            else if (ntasi_aop_mgmt_ap_power_answer(m0, &apState)) {
+                State->ApPwrState = apState;
+                State->SleepAnswers |= NTASI_T8152_SLEEP_ANSWER_AP;
+            }
         } else if (ep < 0x20u) {
             T8152ServiceSysEpMsg(State, ep, m0);
         } else if ((ULONG)(ep - 0x20u) < NTASI_T8152_AFK_SLOT_COUNT) {
@@ -1591,6 +1599,9 @@ static NTSTATUS T8152EpicWrappedCall(PNTASI_AOP_T8152_STATE State,
     NTSTATUS status;
 
     if (!State->AudioServiceFound || State->AfkSharedVa == NULL || !State->AfkEp.have_tx)
+        return STATUS_DEVICE_NOT_READY;
+    /* S9, S10: nothing is written to a stopped or lost AOP. */
+    if (State->Sleep.asleep || State->Sleep.lost)
         return STATUS_DEVICE_NOT_READY;
 
     (VOID)T8152PumpMailboxesOnce(State);
@@ -3232,6 +3243,11 @@ static VOID T8152EvtWatchdogTimer(WDFTIMER Timer)
     st = parent->T8152;
 
     WdfWaitLockAcquire(st->CtrlLock, NULL);
+    /* S12: a tick that ran before the stop could cancel it; it ends here and does not re-arm. */
+    if (st->Sleep.asleep || st->Sleep.lost) {
+        WdfWaitLockRelease(st->CtrlLock);
+        return;
+    }
     st->WatchdogTicks++;
 
     /* 1. 50 ms SN012776 die-temp (>=100 C) & INT_LTCH0 fault tripwire + DVC sync. */
@@ -3445,6 +3461,403 @@ static VOID T8152ArbRelease(PNTASI_AOP_T8152_STATE State, ULONG Ch)
 }
 
 /* ======================================================================== */
+/*  SoC sleep: the AOP role (AppleAopSleepCore.h S1-S16)                    */
+/* ======================================================================== */
+
+/* wdm.h GUID_CONSOLE_DISPLAY_STATE {6FE69556-704A-47A0-8F24-C28D936FDA47}:
+ * 0 off, 1 on, 2 dimmed. */
+static const GUID kT8152ConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u, { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+/*
+ * Sends Msg on Ep, then pumps the mailboxes until the pump sets Bit in SleepAnswers or the sleep
+ * timeout passes. A send the mailbox refuses fails at once. Caller holds CtrlLock.
+ */
+static BOOLEAN T8152SleepSendAwait(PNTASI_AOP_T8152_STATE State, UCHAR Ep, ULONGLONG Msg,
+                                   ULONG Bit)
+{
+    ULONGLONG start = T8152Now100ns();
+    ULONGLONG deadline = start + (ULONGLONG)NTASI_AOP_SLEEP_TIMEOUT_MS * 10000ULL;
+    ULONGLONG lastAct = start;
+
+    State->SleepAnswers &= ~Bit;
+    if (!NT_SUCCESS(T8152MboxSend(&State->Mbox, Ep, Msg)))
+        return FALSE;
+    for (;;) {
+        if (T8152PumpMailboxesOnce(State))
+            lastAct = T8152Now100ns();
+        if ((State->SleepAnswers & Bit) != 0u)
+            return TRUE;
+        if (T8152Now100ns() >= deadline)
+            return FALSE;
+        T8152PollPause(lastAct);
+    }
+}
+
+/* ops.sw: one SLEEP or START, answered by 0x86/0x87 on that endpoint (S4, S8, S13). */
+static bool T8152SleepOpSwitch(void *Ctx, uint8_t Ep, uint64_t Msg)
+{
+    return T8152SleepSendAwait((PNTASI_AOP_T8152_STATE)Ctx, Ep, Msg,
+                               1u << (Ep - NTASI_AOP_SLEEP_EP_FIRST)) != FALSE;
+}
+
+/* ops.ap_power: SET_AP_PWR_STATE on endpoint 0 and the state its answer names (S5, S8). */
+static bool T8152SleepOpApPower(void *Ctx, uint32_t State, uint32_t *Taken)
+{
+    PNTASI_AOP_T8152_STATE st = (PNTASI_AOP_T8152_STATE)Ctx;
+
+    if (!T8152SleepSendAwait(st, 0u, ntasi_aop_mgmt_ap_power(State),
+                             NTASI_T8152_SLEEP_ANSWER_AP))
+        return false;
+    *Taken = st->ApPwrState;
+    return true;
+}
+
+static const struct ntasi_aop_sleep_ops kT8152SleepOps = {
+    T8152SleepOpSwitch,
+    T8152SleepOpApPower,
+};
+
+/* The endpoints the boot started: bit (ep - 0x20). Caller holds CtrlLock. */
+static ULONG T8152SleepStartedMask(PNTASI_AOP_T8152_STATE State)
+{
+    ULONG mask = 0u;
+    ULONG i;
+
+    for (i = 0u; i < NTASI_T8152_AFK_SLOT_COUNT && i < NTASI_AOP_SLEEP_EP_COUNT; i++) {
+        if (State->AfkSlots[i].Started)
+            mask |= 1u << i;
+    }
+    return mask;
+}
+
+/* S1, S6, S14 inputs. Caller holds CtrlLock. */
+static VOID T8152SleepInputs(PNTASI_AOP_T8152_STATE State, struct ntasi_aop_sleep_inputs *In)
+{
+    APPLE_SOC_SLEEP_GATE *gate = State->SleepMember.Gate;
+
+    In->enabled = State->SleepEnabled != FALSE;
+    In->gate_bound = gate != NULL;
+    In->epoch = gate != NULL && gate->EpochActive != 0u &&
+                InterlockedCompareExchange(&State->SleepDisplayOn, 0, 0) == 0;
+    In->booted = State->AopBooted != FALSE;
+    In->streams_idle = !State->SvcHpai.Running && !State->SvcSpkr.Running &&
+                       !State->SvcCout.Running && !State->SvcCin.Running &&
+                       !State->LeapUp && !State->SpeakerRenderRunning &&
+                       State->McaRefCount == 0u && State->JackClockRefCount == 0u;
+    In->amps_idle = !State->AmpsOutputActive && !State->AmpsSenseArmed;
+}
+
+static VOID T8152SleepPublish(PNTASI_AOP_T8152_STATE State)
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, L"AppleAopSleepV1");
+    ULONG v[12];
+    WDFKEY key = NULL;
+
+    v[0] = 1u; /* layout version */
+    v[1] = (State->Sleep.asleep ? 1u : 0u) | (State->Sleep.ap_idle ? 2u : 0u) |
+           (State->Sleep.lost ? 4u : 0u) | (State->SleepMember.Gate != NULL ? 8u : 0u);
+    v[2] = State->Sleep.sleeps;
+    v[3] = State->Sleep.wakes;
+    v[4] = State->Sleep.stop_failures;
+    v[5] = State->Sleep.wake_failures;
+    v[6] = State->Sleep.losses;
+    v[7] = State->Sleep.last_failed_ep;
+    v[8] = State->ApPwrState; /* the last AP power answer, 16 bits as the core compares it */
+    v[9] = State->SleepLastResult;
+    v[10] = State->SleepLastWake;
+    v[11] = State->SleepColdWakes;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(State->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignValue(key, &valueName, REG_BINARY, (ULONG)sizeof(v), v);
+    WdfRegistryClose(key);
+}
+
+static VOID T8152SleepTimersStart(PNTASI_AOP_T8152_STATE State)
+{
+    (VOID)WdfTimerStart(State->DmaTimer, WDF_REL_TIMEOUT_IN_MS(NTASI_T8152_DMA_TIMER_MS));
+    (VOID)WdfTimerStart(State->WatchdogTimer,
+                        WDF_REL_TIMEOUT_IN_MS(NTASI_T8152_WATCHDOG_TIMER_MS));
+}
+
+/* S11: the amps come back only through their boot init and only if nothing was latched. */
+static VOID T8152SleepAmpsBackLocked(PNTASI_AOP_T8152_STATE State)
+{
+    BOOLEAN back = State->SleepAmpsBack;
+
+    State->SleepAmpsBack = FALSE;
+    if (back && !State->NeedEmergencyCutoff && !State->Supervisor.tripped &&
+        !State->Sgv2.hard_fault)
+        (VOID)T8152AmpsInit(State);
+}
+
+/*
+ * S8, S9, S10, S16: the way back. Caller holds SleepLock, not CtrlLock; PASSIVE_LEVEL. The
+ * member's Starting comes first, before any mailbox access.
+ */
+static VOID T8152SleepWake(PNTASI_AOP_T8152_STATE State)
+{
+    enum ntasi_aop_wake_result w;
+    BOOLEAN cold;
+    BOOLEAN run;
+
+    if (!State->Sleep.asleep)
+        return;
+    cold = AppleSocSleepMemberStarting(&State->SleepMember) != 0;
+
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+    run = (T8152Read32(State->Mapped[NTASI_T8152_RES_ASC], NTASI_AOP_CPU_CONTROL) &
+           NTASI_AOP_CPU_RUN) != 0u;
+    w = ntasi_aop_sleep_wake(&State->Sleep, run != FALSE, &kT8152SleepOps, State);
+    State->SleepLastWake = (ULONG)w;
+    if (cold)
+        State->SleepColdWakes++;
+    if (w == NTASI_AOP_WAKE_WARM) {
+        T8152SleepAmpsBackLocked(State);
+        if (cold && State->JackCodecReady) {
+            /* S16: the codec may have lost power; the user's volume is applied at playback. */
+            LONG vol = State->JackDacVolHalfDb;
+            (VOID)T8152JackInit(State);
+            State->JackDacVolHalfDb = vol;
+        }
+        State->WatchdogActive = TRUE;
+    } else {
+        /* S9: amps stay off, timers stay off, nothing more is sent. */
+        State->SleepAmpsBack = FALSE;
+        T8152_LOG(DPFLTR_ERROR_LEVEL, "AOP lost power in a SoC sleep; audio is off until reboot");
+    }
+    WdfWaitLockRelease(State->CtrlLock);
+
+    if (w == NTASI_AOP_WAKE_WARM)
+        T8152SleepTimersStart(State);
+    T8152SleepPublish(State);
+}
+
+/* S1, S2, S6, S10, S11, S12: decides and acts. Caller holds SleepLock; PASSIVE_LEVEL. */
+static VOID T8152SleepEvaluate(PNTASI_AOP_T8152_STATE State)
+{
+    struct ntasi_aop_sleep_inputs in;
+    enum ntasi_aop_sleep_result r;
+    ULONG mask;
+
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+    T8152SleepInputs(State, &in);
+    if (State->Sleep.asleep) {
+        WdfWaitLockRelease(State->CtrlLock);
+        if (!in.epoch)
+            T8152SleepWake(State); /* S10: the display came on or the epoch is over */
+        return;
+    }
+    mask = T8152SleepStartedMask(State);
+    if (!ntasi_aop_sleep_want(&State->Sleep, &in) || mask == 0u) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return;
+    }
+
+    /* S12: the timers stop outside CtrlLock (the watchdog takes it). A stream cannot start in
+     * between: StreamStart holds SleepLock. */
+    State->WatchdogActive = FALSE;
+    WdfWaitLockRelease(State->CtrlLock);
+    (VOID)WdfTimerStop(State->WatchdogTimer, TRUE);
+    (VOID)WdfTimerStop(State->DmaTimer, TRUE);
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+
+    T8152SleepInputs(State, &in);
+    mask = T8152SleepStartedMask(State);
+    if (!ntasi_aop_sleep_want(&State->Sleep, &in) || mask == 0u) {
+        State->WatchdogActive = TRUE;
+        WdfWaitLockRelease(State->CtrlLock);
+        T8152SleepTimersStart(State);
+        return;
+    }
+
+    /* S11: shut as at release; no cutoff is latched. Remember whether they come back. */
+    State->SleepAmpsBack = State->AmpsReady && State->AmpsSdzHigh &&
+                           !State->NeedEmergencyCutoff && !State->Supervisor.tripped &&
+                           !State->Sgv2.hard_fault;
+    if (State->AmpsSdzHigh) {
+        T8152AmpsShutdown(State);
+        (VOID)T8152GpioSetOutput(State, State->Prof.GpioAmpSdz, FALSE);
+        State->AmpsSdzHigh = FALSE;
+    }
+    State->AmpsReady = FALSE;
+
+    r = ntasi_aop_sleep_enter(&State->Sleep, mask, &kT8152SleepOps, State);
+    State->SleepLastResult = (ULONG)r;
+    if (r == NTASI_AOP_SLEEP_OK) {
+        WdfWaitLockRelease(State->CtrlLock);
+        AppleSocSleepMemberStopped(&State->SleepMember);
+        T8152SleepPublish(State);
+        return;
+    }
+
+    /* S4, S5: the core undid what it stopped; the amps and timers come back too. */
+    T8152SleepAmpsBackLocked(State);
+    State->WatchdogActive = TRUE;
+    WdfWaitLockRelease(State->CtrlLock);
+    T8152SleepTimersStart(State);
+    T8152_LOG(DPFLTR_WARNING_LEVEL, "AOP sleep refused (result %u, ep 0x%02x)", (ULONG)r,
+              (ULONG)State->Sleep.last_failed_ep);
+    T8152SleepPublish(State);
+}
+
+static VOID T8152EvtSleepWork(WDFWORKITEM WorkItem)
+{
+    PNTASI_AOP_ADAPTER parent = AppleAopGetContext(WdfWorkItemGetParentObject(WorkItem));
+    PNTASI_AOP_T8152_STATE st = (parent != NULL) ? parent->T8152 : NULL;
+
+    if (st == NULL)
+        return;
+    WdfWaitLockAcquire(st->SleepLock, NULL);
+    if (!st->SleepClosing)
+        T8152SleepEvaluate(st);
+    WdfWaitLockRelease(st->SleepLock);
+}
+
+/* S2, S3: asks the worker. Any IRQL <= DISPATCH_LEVEL. */
+static VOID T8152SleepKick(PNTASI_AOP_T8152_STATE State)
+{
+    if (State->SleepWork != NULL && !State->SleepClosing)
+        WdfWorkItemEnqueue(State->SleepWork);
+}
+
+/* S3: the PEP's ANNOUNCE (gate ready) and QUERY (an epoch starts): bind, vote, ask. */
+static VOID T8152SleepGateCallback(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    PNTASI_AOP_T8152_STATE st = (PNTASI_AOP_T8152_STATE)Context;
+
+    if (Argument1 != APPLE_SOC_SLEEP_GATE_ANNOUNCE && Argument1 != APPLE_SOC_SLEEP_GATE_QUERY)
+        return;
+    AppleSocSleepMemberQuery(&st->SleepMember, (APPLE_SOC_SLEEP_GATE *)Argument2);
+    T8152SleepKick(st);
+}
+
+/* S10: the display edge, both ways; the gate's epoch end has no notify of its own. */
+static NTSTATUS T8152SleepDisplayCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength,
+                                          PVOID Context)
+{
+    PNTASI_AOP_T8152_STATE st = (PNTASI_AOP_T8152_STATE)Context;
+
+    if (SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG) ||
+        !IsEqualGUID(SettingGuid, &kT8152ConsoleDisplayState))
+        return STATUS_SUCCESS;
+    (VOID)InterlockedExchange(&st->SleepDisplayOn, (*(const ULONG *)Value != 0u) ? 1 : 0);
+    T8152SleepKick(st);
+    return STATUS_SUCCESS;
+}
+
+/* S14: Services\...\Enum driver key value SocSleep (DWORD, absent = 0 = off). */
+static BOOLEAN T8152ReadSocSleepRegistry(WDFDEVICE Device)
+{
+    DECLARE_CONST_UNICODE_STRING(name, L"SocSleep");
+    WDFKEY key = NULL;
+    ULONG value = 0u;
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return FALSE;
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)))
+        value = 0u;
+    WdfRegistryClose(key);
+    return (value != 0u) ? TRUE : FALSE;
+}
+
+/*
+ * S14: last in a bring-up that reached its timers. Without the value, or on a board Linux does
+ * not sleep the AOP on, nothing is registered and the role never votes.
+ */
+static VOID T8152SleepOpen(PNTASI_AOP_T8152_STATE State)
+{
+    APPLE_SOC_SLEEP_GATE *gate = NULL;
+    WDF_WORKITEM_CONFIG wiCfg;
+    WDF_OBJECT_ATTRIBUTES attrs;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name;
+
+    AppleSocSleepMemberInit(&State->SleepMember, APPLE_SOC_ROLE_AOP);
+    (VOID)InterlockedExchange(&State->SleepDisplayOn, 1);
+    if (!State->Prof.SleepInS2idle || !T8152ReadSocSleepRegistry(State->Device))
+        return;
+
+    WDF_WORKITEM_CONFIG_INIT(&wiCfg, T8152EvtSleepWork);
+    wiCfg.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = State->Device;
+    if (!NT_SUCCESS(WdfWorkItemCreate(&wiCfg, &attrs, &State->SleepWork))) {
+        State->SleepWork = NULL;
+        return;
+    }
+    State->SleepEnabled = TRUE;
+
+    RtlInitUnicodeString(&name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &name,
+                               OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL,
+                               NULL);
+    if (NT_SUCCESS(ExCreateCallback(&State->SleepGateObject, &oa, TRUE, TRUE))) {
+        State->SleepGateRegistration =
+            ExRegisterCallback(State->SleepGateObject, T8152SleepGateCallback, State);
+        if (State->SleepGateRegistration == NULL) {
+            ObDereferenceObject(State->SleepGateObject);
+            State->SleepGateObject = NULL;
+        }
+    } else {
+        State->SleepGateObject = NULL;
+    }
+    if (State->SleepGateObject == NULL) {
+        State->SleepEnabled = FALSE;
+        return;
+    }
+
+    /* Delivers the current state at once; until then the display counts as on. */
+    if (!NT_SUCCESS(PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(State->Device),
+                                                   &kT8152ConsoleDisplayState,
+                                                   T8152SleepDisplayCallback, State,
+                                                   &State->SleepDisplayRegistration)))
+        State->SleepDisplayRegistration = NULL;
+
+    ExNotifyCallback(State->SleepGateObject, APPLE_SOC_SLEEP_GATE_HELLO, &gate);
+    if (gate != NULL)
+        AppleSocSleepMemberQuery(&State->SleepMember, gate);
+    T8152SleepPublish(State);
+    T8152SleepKick(State);
+}
+
+/*
+ * S10: release. No more kicks; the sources go before the worker is flushed; an AOP asleep is
+ * woken before the teardown sends anything. Adapter->T8152 is already NULL, so a late work item
+ * finds nothing.
+ */
+static VOID T8152SleepClose(PNTASI_AOP_T8152_STATE State)
+{
+    if (State->SleepLock != NULL) {
+        WdfWaitLockAcquire(State->SleepLock, NULL);
+        State->SleepClosing = TRUE;
+        WdfWaitLockRelease(State->SleepLock);
+    }
+    if (State->SleepDisplayRegistration != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(State->SleepDisplayRegistration);
+        State->SleepDisplayRegistration = NULL;
+    }
+    if (State->SleepGateRegistration != NULL) {
+        ExUnregisterCallback(State->SleepGateRegistration);
+        State->SleepGateRegistration = NULL;
+    }
+    if (State->SleepGateObject != NULL) {
+        ObDereferenceObject(State->SleepGateObject);
+        State->SleepGateObject = NULL;
+    }
+    if (State->SleepWork != NULL)
+        WdfWorkItemFlush(State->SleepWork);
+    if (State->SleepLock != NULL) {
+        WdfWaitLockAcquire(State->SleepLock, NULL);
+        T8152SleepWake(State);
+        WdfWaitLockRelease(State->SleepLock);
+    }
+}
+
+/* ======================================================================== */
 /*  Stream Start / Stop (PASSIVE_LEVEL, called from ACX callbacks)          */
 /* ======================================================================== */
 
@@ -3456,7 +3869,15 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
     if (State == NULL)
         return STATUS_INVALID_DEVICE_STATE;
 
+    /* S10, S12: wake first; held to the end, so no stop starts under this stream. */
+    WdfWaitLockAcquire(State->SleepLock, NULL);
+    T8152SleepWake(State);
     WdfWaitLockAcquire(State->CtrlLock, NULL);
+    if (State->Sleep.lost) { /* S9 */
+        WdfWaitLockRelease(State->CtrlLock);
+        WdfWaitLockRelease(State->SleepLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
 
     switch (Kind) {
     case NtasiT8152StreamHpai:
@@ -3794,6 +4215,9 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
     }
 
     WdfWaitLockRelease(State->CtrlLock);
+    WdfWaitLockRelease(State->SleepLock);
+    if (!NT_SUCCESS(status))
+        T8152SleepKick(State); /* S2: a failed start leaves the streams as they were */
     return status;
 }
 
@@ -3929,6 +4353,7 @@ VOID AppleAopT8152StreamStop(PNTASI_AOP_T8152_STATE State,
     }
 
     WdfWaitLockRelease(State->CtrlLock);
+    T8152SleepKick(State); /* S2: no second QUERY comes for a stream that ends in an epoch */
 }
 
 /* ======================================================================== */
@@ -3995,6 +4420,7 @@ static VOID T8152SelectBoard(PNTASI_AOP_T8152_STATE State, NTASI_AOP_BOARD Board
         p->SpkrSlots = NTASI_T8142_SPKR_SLOTS;
         p->SenseFrameBytes = NTASI_T8142_SENSE_FRAME_BYTES;
         p->SenseFeedsSupervisor = FALSE;
+        p->SleepInS2idle = TRUE; /* aop.rs HW_CFG_T8142.sleep_in_s2idle */
     } else {
         p->ResCount = NTASI_T8152_RES_COUNT;
         p->GpioAmpSdz = NTASI_T8152_GPIO_AMP_SDZ;
@@ -4175,6 +4601,12 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = Adapter->Device;
     status = WdfWaitLockCreate(&attrs, &st->CtrlLock);
+    if (!NT_SUCCESS(status))
+        goto fail;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = Adapter->Device;
+    status = WdfWaitLockCreate(&attrs, &st->SleepLock);
     if (!NT_SUCCESS(status))
         goto fail;
 
@@ -4451,6 +4883,9 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     st->LastError = (LONG)STATUS_SUCCESS;
     T8152PublishStatusRegistry(st);
 
+    /* S14: the SoC-sleep role, off unless the driver key asks for it on a board that has it. */
+    T8152SleepOpen(st);
+
     {
         ULONG id0 = 0u, id1 = 0u;
         if (st->Prof.Board == NtasiAopBoardJ804) {
@@ -4532,6 +4967,9 @@ VOID AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
     if (st == NULL)
         return;
 
+    /* S10: the sleep sources go and an AOP asleep is woken before anything below sends. */
+    T8152SleepClose(st);
+
     st->WatchdogActive = FALSE;
     if (st->BrokerDevice != NULL) {
         T8152BrokerGetContext(st->BrokerDevice)->State = NULL;
@@ -4555,6 +4993,14 @@ VOID AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
     if (st->SenseStaging != NULL) {
         ExFreePoolWithTag(st->SenseStaging, NTASI_T8152_POOL_TAG);
         st->SenseStaging = NULL;
+    }
+
+    /* S10, 19: the vote goes with the driver; a work item queued before the close has run. */
+    AppleSocSleepMemberLeave(&st->SleepMember);
+    if (st->SleepWork != NULL) {
+        WdfWorkItemFlush(st->SleepWork);
+        WdfObjectDelete(st->SleepWork);
+        st->SleepWork = NULL;
     }
 
     T8152UnmapResources(st);
@@ -4736,10 +5182,12 @@ NTSTATUS AppleAopT8152SensorGetInfo(PNTASI_AOP_T8152_STATE State,
     OutInfo->Size = sizeof(*OutInfo);
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
-    if (State->AopBooted)
+    /* S10: refused while the AOP sleeps; the poll must not undo the sleep. */
+    if (State->AopBooted && ntasi_aop_sleep_broker_allowed(&State->Sleep))
         (VOID)T8152PumpMailboxesOnce(State);
 
-    OutInfo->Ready = (State->AopBooted && State->AudioServiceFound) ? 1u : 0u;
+    OutInfo->Ready = (State->AopBooted && State->AudioServiceFound &&
+                      ntasi_aop_sleep_broker_allowed(&State->Sleep)) ? 1u : 0u;
     /* T8152 (Setup-Port AOP) sensor services always use EPIC v4 (sub_version=4) even
      * though STD_SERVICE announcements carry sub_version=2 in the outer envelope. */
     OutInfo->EpicSubVersion = 4u;
@@ -4806,7 +5254,7 @@ NTSTATUS AppleAopT8152SensorEpicCall(PNTASI_AOP_T8152_STATE State,
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
 
-    if (!State->AopBooted) {
+    if (!State->AopBooted || !ntasi_aop_sleep_broker_allowed(&State->Sleep)) { /* S10 */
         WdfWaitLockRelease(State->CtrlLock);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -4915,7 +5363,7 @@ NTSTATUS AppleAopT8152SensorPollReports(PNTASI_AOP_T8152_STATE State,
     RtlZeroMemory(Out, sizeof(*Out));
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
-    if (State->AopBooted)
+    if (State->AopBooted && ntasi_aop_sleep_broker_allowed(&State->Sleep)) /* S10 */
         (VOID)T8152PumpMailboxesOnce(State);
 
     for (i = 0u; i < NTASI_AOP_BROKER_MAX_REPORTS && State->SensorReportCount > 0u; i++) {

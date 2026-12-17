@@ -82,7 +82,7 @@
 enum apple_soc_sleep_role {
     APPLE_SOC_ROLE_ANS = 0,  /* "ans":     AppleNvme */
     APPLE_SOC_ROLE_MTP,      /* "mtp":     AppleMtpHid */
-    APPLE_SOC_ROLE_AOP,      /* "aop":     AppleAopBus */
+    APPLE_SOC_ROLE_AOP,      /* "aop":     AppleAopAudio */
     APPLE_SOC_ROLE_SMC,      /* "smc":     AppleSmcGpio */
     APPLE_SOC_ROLE_SEP,      /* "sep":     the SEP owner */
     APPLE_SOC_ROLE_DCP,      /* "dcp":     AppleDcp */
