@@ -937,10 +937,11 @@ static struct agxw_g17_boot_config last_cfg;
 
 static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
 {
-    struct agxw_g17_boot_ops ops = {NULL,     mmio_read32, mmio_write32, mmio_read64,
-                                    mmio_write64, sleep_us, stall_us,     counter,
-                                    barrier,  tlbi_all,    alloc_dma,    NULL,
-                                    NULL,     NULL};
+    struct agxw_g17_boot_ops ops = {.read32 = mmio_read32, .write32 = mmio_write32,
+                                    .read64 = mmio_read64, .write64 = mmio_write64,
+                                    .sleep_us = sleep_us,  .stall_us = stall_us,
+                                    .counter = counter,    .barrier = barrier,
+                                    .tlbi_all = tlbi_all,  .alloc_dma = alloc_dma};
     struct agxw_g17_boot_config cfg;
     struct agxw_kernel_uat_page lower;
     uint8_t *cpu;
@@ -1351,9 +1352,12 @@ static void timed_cases(void)
               (unsigned long long)r.iterations, (unsigned long long)r.detail);
         /* (E) the condition comes: counted, no expiry. */
         e = timed_run(t, 0);
-        check(e.status == 0 && e.timeouts == 0 && e.backstops == 0 &&
+        /* 1i: a G17 answers POWER_OFF once both CPUs stopped, its SGX list is
+         * not read (a gated SGX block raises an SError). */
+        check(e.status == (t->kind == TIMED_READBACK ? (int)AGXW_G17_STOPPED_POWER_OFF : 0) &&
+                  e.timeouts == 0 && e.backstops == 0 &&
                   (t->kind != TIMED_RETAINED || e.retained_stop == 2u),
-              "%s (E): the condition comes, status 0, no expiry recorded", t->name);
+              "%s (E): the condition comes, status %d, no expiry recorded", t->name, e.status);
     }
     {
         /* (E) happy path in time mode: waits counted per class, nothing expired. */
@@ -1477,11 +1481,7 @@ int main(int argc, char **argv)
           "trace channel drained");
     check(m.graph_frees == 0 && m.table_frees == 0 && boot->graph.state == AGXW_G17_PUBLISHED,
           "running graph published (release prohibited), nothing freed");
-    check(agxw_g17_boot_run(boot, &(struct agxw_g17_boot_ops){&m, mmio_read32, mmio_write32,
-                                                                mmio_read64, mmio_write64,
-                                                                sleep_us, sleep_us, counter,
-                                                                barrier, tlbi_all, alloc_dma, NULL,
-                                                                NULL, NULL},
+    check(agxw_g17_boot_run(boot, &last_ops,
                             &(struct agxw_g17_boot_config){0}) == AGXW_G17_BOOT_ERR_STATE,
           "second start in the same boot is refused");
     snprintf(path, sizeof(path), "%s/trace.bin", argv[1]);
