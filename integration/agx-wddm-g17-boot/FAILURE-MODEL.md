@@ -218,3 +218,59 @@ S14. The interrupt handler reads a mailbox of a domain that is down. It is
     domain could not be raised.
 S15. An idle word read at the hold (domain gated, actual 0 or 4) is put back
     as the target, so that the domain stays off after the release.
+
+## SoC sleep in the miniport (T8142, `GpuSocSleep`)
+
+Written before the code. The miniport holds the session (above) during a
+standby epoch, votes the GPU's role down with the SoC sleep gate, and releases
+it at the first use. The hypervisor sleeps the SoC only with every core parked
+inside an epoch and only while every role is down, and changes the gate's
+generation before any core runs again. Everything below DeviceLock unless said.
+
+W1. The GPU is used while held. Every path that reaches the session takes one
+    way back, before its first access: a submit, a wake of the adapter, a
+    message from the firmware, the GPU off, the retained stop. A context table
+    edit and its TLB invalidation are memory and no GPU register, so a VM may
+    be made, changed or destroyed while held.
+W2. The vote stays down while the GPU is started again: the way back takes the
+    vote away (and the allowance with it) before anything else.
+W3. A real sleep is taken for none, or none for one: only the generation kept
+    at the vote decides, compared once, after the vote is gone.
+W4. The vote goes down before the session is held, or with a message still in
+    an interrupt ring, which the restart would throw away: the rings are
+    drained by the service's own poll first and looked at again after the
+    hold; one that came in between opens the session again, no vote made.
+W5. The interrupt routine reads a mailbox whose domain is down: the display's
+    interrupt shares the routine, so it runs before anything restarted the
+    GPU. While held it compares the generation itself: the same one means the
+    domain is as it was (no sleep can begin while the routine runs), another
+    one means no GPU register is read.
+W6. A held GPU still counts as work: the watchdog timer, the idle service, the
+    thermal poll keep cores awake, or poll the firmware and so open the
+    session at once. None of them runs or is armed for a held session; a
+    reset, a fault record and an urgent journal write still are.
+W7. The hold is tried too early or too often: with work queued, running, or
+    not yet reported; right after work (the desktop draws at its own pace);
+    with a performance floor. Those are asked again four times a second, only
+    during an epoch; a session that can never be held (lost, faulted, another
+    chip) is not asked again before the next epoch.
+W8. The memory is gone as well (hibernation): the way back ends in the cold
+    start, as a wake does without the hold.
+W9. The restart fails: the session is lost as after any other GPU loss, work
+    that comes later is refused, nothing else is. The GPU is confirmed off
+    before that is said.
+W10. The floor votes of the memory controller went with the power, and are
+    put back as if they were still the ones from before: forgotten, then
+    raised anew.
+W11. A stop, a remove, or a start that failed leaves the thread or the gate's
+    callback behind, or stays down for good: the callback is taken back, the
+    thread joined, the session opened, then the role left; in that order, and
+    without DeviceLock while waiting.
+W12. The knob is off, there is no hypervisor, no power plug-in, or one of
+    another gate version: nothing is held and the role never votes, so the
+    SoC does not sleep. Without the knob nothing of this is started.
+W13. The journal is written to the disk for every hold: holds are counted,
+    only a restart or a loss is journalled.
+W14. A shutdown or a fatal stop of the GPU while held stops coprocessors of a
+    domain that is down: the GPU off opens the session first; when that shows
+    the GPU has nothing left to stop, it is off.

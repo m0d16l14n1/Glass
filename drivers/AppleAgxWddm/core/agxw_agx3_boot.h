@@ -1077,7 +1077,11 @@ enum agxw_g17_ddi_reason {
     /* SERVICE: the GPU had lost its power while suspended (hibernation) and
      * its firmware was started again; status = the result, where = what showed
      * the loss (AGXW_G17_POWER_LOST_*), detail = microseconds. */
-    AGXW_G17_REASON_COLD_RESTART = 54
+    AGXW_G17_REASON_COLD_RESTART = 54,
+    /* SERVICE: a session held for a SoC sleep was opened after one (a hold no
+     * sleep came to is only counted); status = the result, where = an
+     * AGXW_G17_SOC_* value, detail = microseconds. */
+    AGXW_G17_REASON_SOC_RESTART = 55
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {

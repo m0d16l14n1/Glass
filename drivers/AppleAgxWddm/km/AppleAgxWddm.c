@@ -1902,6 +1902,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
      * the lift the first JOB_OPEN can happen, so the prewarm runs. */
     if (!Unified || adapter->J813FirstDrawLift)
         AgxwG17SessionStartPrewarm(adapter);
+    AgxwG17SocSleepStart(adapter);
     AgxwVideoNodesStart(adapter);
     AgxwPublishHardwareInformation(adapter);
     *NumberOfVideoPresentSources = Unified ? displaySources : 0;
@@ -3055,6 +3056,7 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
         KeLeaveCriticalRegion();
     }
     if (Adapter->J813UnifiedStopStage == 2u) {
+        AgxwG17SocSleepStop(Adapter);
         AgxwG17RenderStopThermal(Adapter);
         if (!AgxwG17SessionPrewarmQuiesce(Adapter) ||
             !AgxwCompletionCloseDeferredForPnpSleep(Adapter)) {
@@ -3185,6 +3187,7 @@ static VOID AgxwUnifiedKeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN Wai
     }
     if (!AgxwCompletionCancelDeferred(Adapter))
         (VOID)InterlockedExchange(&Adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
+    AgxwG17SocSleepStop(Adapter);
     AgxwG17RenderStopThermal(Adapter);
     AgxwDisplayQuiesceSnapshotTelemetry(Adapter, FALSE);
     if (WaitVsyncWorker) {
@@ -3362,6 +3365,7 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
         return allocationStatus;
     /* G17 render (A7): the job-memory prewarm journals through this adapter;
      * it must be done with it before the adapter is freed below. */
+    AgxwG17SocSleepStop(adapter);
     AgxwG17RenderStopThermal(adapter);
     if (!AgxwG17SessionPrewarmQuiesce(adapter) || !AgxwCompletionCancelDeferred(adapter))
     {

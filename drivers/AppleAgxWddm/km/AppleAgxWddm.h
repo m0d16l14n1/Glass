@@ -122,6 +122,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_agx3_params.h"
 #include "agxw_unified_resources.h"
 #include "AppleDisplayLibrary.h"
+#include "../../../include/AppleSocSleepGate.h"
 
 /*
  * AGXW_ADAPTER embeds APPLE_DISPLAY_DEVICE, which embeds DXGKRNL_INTERFACE,
@@ -1211,6 +1212,29 @@ typedef struct _AGXW_VIDEO_NODE_STATE {
     struct _AGXW_ADAPTER *Adapter;
     LONGLONG QpcFrequency;
 } AGXW_VIDEO_NODE_STATE, *PAGXW_VIDEO_NODE_STATE;
+
+/* The GPU's role in the SoC sleep gate (AppleAgxWddmUnifiedSocSleep.c;
+ * integration/agx-wddm-g17-boot/FAILURE-MODEL.md W1-W14). All zero, and the
+ * gate never heard of, unless the driver key's GpuSocSleep is set. */
+typedef struct _AGXW_G17_SOC_SLEEP {
+    APPLE_SOC_SLEEP_MEMBER Member; /* DeviceLock, but for the gate's callback */
+    /* The gate's generation at the hold, for the interrupt routine: written
+     * before G17IrqArmed says held. */
+    volatile LONG64 HoldGeneration;
+    BOOLEAN Started; /* PnP start and stop only */
+    volatile LONG Stop;
+    KEVENT Want; /* look at the gate again */
+    PKTHREAD Thread;
+    PCALLBACK_OBJECT GateObject;
+    PVOID GateRegistration;
+    /* W13: evidence, kept in memory. */
+    volatile LONG Holds;
+    volatile LONG Busy;     /* asked to hold, not possible yet */
+    volatile LONG Refused;  /* a session that cannot be held */
+    volatile LONG Kept;     /* opened again, no sleep came */
+    volatile LONG Restarts; /* a sleep came: started again */
+    volatile LONG Losses;   /* opened into a loss or a cold start */
+} AGXW_G17_SOC_SLEEP;
 
 typedef struct _AGXW_ADAPTER {
     /* --- dxgkrnl linkage --- */
@@ -4308,7 +4332,7 @@ typedef struct _AGXW_ADAPTER {
     /* 0.45.0.0 Pillar 1: J813 hardware GPU completion IRQ state (appended at
      * 0x5be30; all earlier crash-decoder offsets unchanged). */
     ULONG J813InterruptCount;
-    volatile LONG G17IrqArmed;          /* 0=off/unmapped, 1=active, 2=silence-discard */
+    volatile LONG G17IrqArmed;          /* 0=off/unmapped, 1=active, 2=silence-discard, 3=held for a SoC sleep */
     volatile LONG G17IrqInBoot;         /* 1 during AgxwG17BootSession, 0 in runtime */
     volatile LONG G17IrqOverflow;
     volatile LONG G17IrqMessages[2];    /* [0]=GFX (AIC 1126), [1]=GFX1 (AIC 1130) */
@@ -4422,6 +4446,9 @@ typedef struct _AGXW_ADAPTER {
     /* Unified ACPI HWID-selected profile ID (AGXW_PROFILE_*, appended at tail;
      * 0 when non-unified or legacy J813 fallback; all earlier offsets frozen). */
     uint32_t UnifiedProfileId;
+    /* The GPU's part in a SoC sleep (AppleAgxWddmUnifiedSocSleep.c, appended
+     * at tail; all earlier offsets frozen). */
+    AGXW_G17_SOC_SLEEP G17Soc;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u
@@ -5434,6 +5461,12 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
  * the firmware still runs, else an AGXW_G17_POWER_LOST_* reason. */
 ULONG AgxwG17SessionPowerLostLocked(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionColdRestartLocked(PAGXW_ADAPTER Adapter);
+/* DeviceLock held, PASSIVE: the session closed for a SoC sleep and the GPU's
+ * role voted down. STATUS_DEVICE_BUSY: ask again; any other failure: not in
+ * this state. Release is the way back, an AGXW_G17_SOC_* result; a session
+ * that is not held is AGXW_G17_SOC_KEPT, at no cost. */
+NTSTATUS AgxwG17SessionSocHoldLocked(PAGXW_ADAPTER Adapter);
+ULONG AgxwG17SessionSocReleaseLocked(PAGXW_ADAPTER Adapter);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
 PAGXW_ADAPTER AgxwG17SessionPlatformAdapter(void *PlatformContext);
@@ -5639,6 +5672,16 @@ BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIsPowerSuspended(_In_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17RenderSuspend(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17RenderResume(_Inout_ PAGXW_ADAPTER Adapter);
+/* The SoC sleep's hold and its end (PASSIVE, no lock held): the thread of
+ * AppleAgxWddmUnifiedSocSleep.c and its stop. STATUS_DEVICE_BUSY: ask again. */
+NTSTATUS AgxwG17RenderSocHold(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderSocRelease(_Inout_ PAGXW_ADAPTER Adapter);
+/* AppleAgxWddmUnifiedSocSleep.c. Start: the end of a successful start, behind
+ * the driver key's GpuSocSleep. Stop: idempotent, joins the thread and opens
+ * the session. Both PASSIVE, no lock held. Kick: <= DISPATCH, look again. */
+VOID AgxwG17SocSleepStart(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwG17SocSleepStop(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwG17SocSleepKick(_Inout_ PAGXW_ADAPTER Adapter);
 /* Any IRQL: TRUE when an in-flight G17 job is in a phase without a firmware
  * completion IRQ (TA split wait, compute queue install, or post-signal settle). */
 BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter);
