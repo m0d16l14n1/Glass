@@ -2230,8 +2230,8 @@ StartCrashDumpHardware(
         .write32 = NvmeWrite32,
         .dma_read_barrier = DmaBarrier,
         .dma_write_barrier = DmaBarrier,
-        /* No RTKit service or interrupt synchronization exists in dump I/O. */
-        .service = NULL,
+        /* Stall 1 us per poll in dump mode so APPLE_NVME_POLL_LIMIT (~2 s) does not collapse. */
+        .service = PollPause,
         .synchronize = NULL,
     };
     int status;
@@ -6219,6 +6219,9 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     case SRB_FUNCTION_SHUTDOWN:
         if (adapter->ScsiPolicy.read_only) {
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        } else if (adapter->SleepParked) {
+            LeaveSocSleepPark(adapter);
+            Srb->SrbStatus = SRB_STATUS_SUCCESS;
         } else {
             BOOLEAN pausedAsync = FALSE;
             if (!adapter->CrashDumpMode &&
@@ -6318,8 +6321,11 @@ AppleNvmeHwResetBus(PVOID DeviceExtension, ULONG PathId)
     /* Crash-dump StorPort requests no destructive bus reset. */
     if (adapter->DumpMode != 0)
         return TRUE;
-    if (!adapter->HardwareReady)
+    if (!adapter->HardwareReady) {
+        if (adapter->SleepParked)
+            LeaveSocSleepPark(adapter);
         return FALSE;
+    }
     (void)StopHardware(adapter);
     adapter->HardwareReady = StartHardware(adapter);
     return adapter->HardwareReady;
@@ -6353,6 +6359,10 @@ AppleNvmeHwAdapterControl(
     case ScsiStopAdapter:
         if (adapter->DumpMode != 0)
             return ScsiAdapterControlUnsuccessful;
+        if (adapter->HibernateQuiesced) {
+            ANS_LOG("adapter control: stop skipped (hibernate quiesced)\n");
+            return ScsiAdapterControlSuccess;
+        }
         ANS_LOG("adapter control: stop (parked=%u ready=%u)\n",
                 (unsigned)adapter->SleepParked, (unsigned)adapter->HardwareReady);
         LeaveSocSleepPark(adapter); /* R8 */
@@ -6434,7 +6444,8 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         AppleNvmeServiceKeyLength = RegistryPath->Length;
     }
     AppleSocSleepMemberInit(&AppleNvmeMember, APPLE_SOC_ROLE_ANS);
-    AppleNvmeSocSleep = ReadSocSleep();
+    AppleNvmeSocSleep = (DriverObject != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL) ?
+                        ReadSocSleep() : 0;
     if (AppleNvmeSocSleep != 0)
         ANS_LOG("DriverEntry: Parameters\\SocSleep=%lu\n", AppleNvmeSocSleep);
     RtlZeroMemory(&initialization, sizeof(initialization));

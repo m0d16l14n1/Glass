@@ -3548,7 +3548,7 @@ static VOID T8152SleepInputs(PNTASI_AOP_T8152_STATE State, struct ntasi_aop_slee
     In->gate_bound = gate != NULL;
     In->epoch = gate != NULL && gate->EpochActive != 0u &&
                 InterlockedCompareExchange(&State->SleepDisplayOn, 0, 0) == 0;
-    In->booted = State->AopBooted != FALSE;
+    In->booted = State->AopBooted != FALSE && !State->Suspended && !State->HibernateExit;
     In->streams_idle = !State->SvcHpai.Running && !State->SvcSpkr.Running &&
                        !State->SvcCout.Running && !State->SvcCin.Running &&
                        !State->LeapUp && !State->SpeakerRenderRunning &&
@@ -3912,6 +3912,7 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
 
     if (State->Suspended) {
         WdfWaitLockRelease(State->CtrlLock);
+        WdfWaitLockRelease(State->SleepLock);
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -5243,6 +5244,15 @@ VOID AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernating)
     st->HibernateExit = Hibernating;
     Adapter->HardwareReady = FALSE;
     WdfWaitLockRelease(st->CtrlLock);
+
+    /* Ensure no in-flight or re-queued sleep work re-enters SoC sleep during D3/S4/S5. */
+    if (st->SleepWork != NULL)
+        WdfWorkItemFlush(st->SleepWork);
+    if (st->SleepLock != NULL) {
+        WdfWaitLockAcquire(st->SleepLock, NULL);
+        T8152SleepWake(st);
+        WdfWaitLockRelease(st->SleepLock);
+    }
 }
 
 VOID AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)

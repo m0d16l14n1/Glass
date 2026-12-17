@@ -4878,6 +4878,8 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
              ActionType == PowerActionShutdownReset ||
              ActionType == PowerActionShutdownOff);
         if (DevicePowerState != PowerDeviceD0) {
+            if (AgxwUsesAgx3Backend(adapter))
+                AgxwG17RenderSocRelease(adapter);
             if (AgxwUsesAgx3Backend(adapter) && !isShutdown) {
                 NTSTATUS suspendStatus = AgxwG17RenderSuspend(adapter);
                 if (!NT_SUCCESS(suspendStatus)) {

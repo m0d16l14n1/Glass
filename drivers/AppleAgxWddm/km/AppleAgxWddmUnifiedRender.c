@@ -8766,6 +8766,7 @@ NTSTATUS AgxwG17RenderSocHold(PAGXW_ADAPTER Adapter)
         status = STATUS_SUCCESS;
     else if (Adapter->Stopping || Adapter->PnpRetainedStop || st->Boot == NULL ||
              !st->Boot->running || st->Boot->faulted ||
+             InterlockedCompareExchange(&st->PowerSuspended, 0, 0) != 0 ||
              InterlockedCompareExchange(&st->Lost, 0, 0) != 0 ||
              InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) != 0)
         status = STATUS_INVALID_DEVICE_STATE;

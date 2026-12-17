@@ -135,8 +135,8 @@ AppleSocSleepGateEpochEnter(APPLE_SOC_SLEEP_GATE *Gate, APPLE_SOC_GATE_HVC Hvc, 
 {
     (void)AppleSocSleepGateGenerationWith(Gate, Hvc, Context);
     (void)APPLE_SOC_GATE_AND64(&Gate->Down, 0ull);
-    (void)APPLE_SOC_GATE_INC64(&Gate->Seq);
     Store32(&Gate->EpochActive, 1u);
+    (void)APPLE_SOC_GATE_INC64(&Gate->Seq);
 }
 
 void
@@ -144,4 +144,5 @@ AppleSocSleepGateEpochExit(APPLE_SOC_SLEEP_GATE *Gate)
 {
     Store32(&Gate->EpochActive, 0u);
     Store32(&Gate->Sent, 0u);
+    (void)APPLE_SOC_GATE_INC64(&Gate->Seq);
 }
