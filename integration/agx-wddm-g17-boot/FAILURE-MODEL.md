@@ -165,3 +165,56 @@ R6. An idle GPU is taken for a lost one. The GFX domain gates itself between
     frames: J815 reads actual 0 with the boot's own word (0x0f002300), or 4
     (0x244). Neither says the firmware is gone, so no register state on its
     own is a loss, and starting the GPU again there is refused.
+
+## SoC sleep hold (T8142)
+
+Written before the code. In a SoC sleep DRAM stays and the GPU's domain goes
+off. The hypervisor stops both coprocessors and lowers the domain at the
+sleep's commit, with every core parked, and leaves the domain down: the only
+way out of that step is the reset, which changes the sleep generation. So the
+driver stops nothing. `agxw_g17_boot_soc_hold()` closes the idle session
+before the GPU's sleep vote, and `agxw_g17_boot_soc_release()` opens it again:
+as it was when no sleep came, or, after a real one, with the domain raised and
+both coprocessors restarted warm (Linux g17/sleep.rs `up()`). The firmware
+keeps its rings and state in DRAM, so it gets no initdata again.
+
+S1. The hold does harm: it reads a coprocessor register (an idle GPU gates
+    itself, and such a read stalls the bus) or writes anything. It may read
+    the two power words only.
+S2. A session that cannot sleep is held: not running, faulted, with reports
+    or received messages waiting, with a performance floor set, held already,
+    or of another chip. Each is refused, the session untouched.
+S3. Something reaches the GPU while it is held: a doorbell, a poll, a key
+    slot write, a stop, the GPU off. After a sleep the domain is down and
+    such an access stalls the bus. Each is refused and counted; a TLB
+    invalidation, which is no GPU register, is still carried out, so a
+    mapping torn down meanwhile does not stay live.
+S4. The release touches a GPU register before both domains read ACTIVE, or
+    waits without bound, or goes on after a raise that failed.
+S5. Firmware that never stopped is started again: without a sleep the release
+    writes nothing and reads nothing.
+S6. The restart departs from Linux: GPX, GFX; boot control; auto-enable;
+    gating; GFX1, then GFX; the power-on note to GFX, then GFX1, last. The
+    receive side of each mailbox is enabled before its CPU runs.
+S7. The firmware is initialised again: endpoints started, an initdata
+    doorbell, the idle policy, a log buffer, or an endpoint-map reply of the
+    cold form instead of the map echoed with bit 1.
+S8. Something from before the sleep is taken for an answer after it: a message
+    left in a ring, a hello, endpoint-map or power flag.
+S9. A coprocessor is not as the hypervisor leaves it (RUN or bit 5 still set
+    after the sleep), and it is started over: refused, the session closed.
+S10. A restart that fails leaves the session open, or is tried again, or waits
+    for the cold start's minutes: closed, both coprocessors asked to stop,
+    each handshake wait bounded to about a second.
+S11. A fault while held touches the hardware, or is forgotten at the release.
+S12. The memory is gone as well (hibernation on top of the hold): the release
+    touches nothing and hands over to the cold start.
+S13. The second sleep differs from the first: bits of the power words the
+    hypervisor and firmware rely on (AUTO, MIN, AUTO_ENABLE) are lost, or the
+    record of one sleep decides the next.
+S14. The interrupt handler reads a mailbox of a domain that is down. It is
+    told HELD before the hold returns, RESTART (nothing armed) before the
+    domain is raised, ON before the first coprocessor starts, OFF when the
+    domain could not be raised.
+S15. An idle word read at the hold (domain gated, actual 0 or 4) is put back
+    as the target, so that the domain stays off after the release.

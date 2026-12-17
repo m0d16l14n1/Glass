@@ -149,7 +149,11 @@ enum agxw_g17_stage {
     AGXW_G17_STAGE_INITDATA_GFX,
     AGXW_G17_STAGE_OPENINGS,
     AGXW_G17_STAGE_IDLE_POLICY,
-    AGXW_G17_STAGE_RUNNING
+    AGXW_G17_STAGE_RUNNING,
+    /* After a SoC sleep (agxw_g17_boot_soc_release); RUNNING again at its end. */
+    AGXW_G17_STAGE_SOC_RAISE,
+    AGXW_G17_STAGE_SOC_RESTART_GFX1,
+    AGXW_G17_STAGE_SOC_RESTART_GFX
 };
 
 enum agxw_g17_boot_result {
@@ -208,8 +212,15 @@ struct agxw_g17_boot_ops {
     /* Optional power-gate hook for DIRQL ISR gating: called with powered_on=1
      * right after PMGR GPX+GFX reach PS_ACTIVE (before CPU_START_GFX1), and
      * with powered_on=0 right after stop_confirm confirms both CPUs stopped
-     * and BEFORE power_off_domain(PMGR_GFX). */
+     * and BEFORE power_off_domain(PMGR_GFX). A SoC sleep adds two values
+     * (AGXW_G17_POWER_HOOK_*): HELD at the hold, the domain up until the
+     * sleep's commit takes it down; RESTART once awake after a real sleep,
+     * the domain down and every message read before it void. */
     void (*on_power_state)(void *context, uint32_t powered_on);
+#define AGXW_G17_POWER_HOOK_OFF 0u
+#define AGXW_G17_POWER_HOOK_ON 1u
+#define AGXW_G17_POWER_HOOK_HELD 2u
+#define AGXW_G17_POWER_HOOK_RESTART 3u
     /* Optional data-cache clean to Point of Coherency (`dc cvac` + `dsb sy`).
      * Required on T6031 G15C where the GPU UAT table walker does not snoop CPU
      * caches (Linux asahi mmu.rs clean_poc: true). NULL-safe on snooping SoCs. */
@@ -606,6 +617,15 @@ struct agxw_g17_boot {
      * one refused is counted. The last stop readback, per role. */
     uint8_t powered_off;
     uint32_t refused_after_off;
+    /* A SoC sleep (agxw_g17_boot_soc_hold): no register or mailbox access
+     * until the release, each one refused counted; warm while the release
+     * restarts the firmware. The GPX and GFX power words as the hold read them
+     * and as the release found them, and the restarts so far. */
+    uint8_t soc_held;
+    uint8_t warm;
+    uint32_t refused_held;
+    uint32_t soc_saved[2], soc_found[2];
+    uint32_t soc_restarts;
     uint32_t stop_last[AGXW_G17_ROLES][2]; /* CPU_CONTROL, CPU_STATUS */
     /* Set by the admit (COUNTER-RATE-FAILURES.md); 0 before it, and every wait
      * then expires at once (fail closed). */
@@ -711,6 +731,24 @@ uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *boot);
  * contract is agxw_g17_boot_run's. */
 int agxw_g17_boot_run_cold(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
                            const struct agxw_g17_boot_config *config);
+
+/* A SoC sleep (T8142): DRAM stays, the hypervisor stops both coprocessors and
+ * takes the GPU's domain down at the sleep's commit. The hold closes the idle
+ * session before the GPU's vote for the sleep; the caller has no work in
+ * flight and holds every runtime user out until the release. While held no
+ * register or mailbox access is made (a fault only marks the session), context
+ * updates and TLB invalidations are. 0, or ERR_STATE / ERR_BUSY with the
+ * session as it was. */
+int agxw_g17_boot_soc_hold(struct agxw_g17_boot *boot);
+/* Opens it again. `slept`: whether the SoC slept since the hold, or that it is
+ * unknown. Without a sleep the firmware never stopped and nothing is touched;
+ * after one the domain is raised and the firmware restarted with the state it
+ * kept in DRAM. A session not held answers KEPT. */
+#define AGXW_G17_SOC_KEPT 0u      /* as it was at the hold */
+#define AGXW_G17_SOC_RESTARTED 1u /* running again after the sleep */
+#define AGXW_G17_SOC_COLD 2u      /* memory is a new boot's too: agxw_g17_boot_run_cold() */
+#define AGXW_G17_SOC_LOST 3u      /* faulted while held, or the restart failed: closed */
+uint32_t agxw_g17_boot_soc_release(struct agxw_g17_boot *boot, uint32_t slept);
 
 /* Caller has closed producers, proved all queue owners retired, and drained
  * service callbacks. Stops both ASCs with bounded readback; retains every
