@@ -318,6 +318,13 @@ NTSTATUS ChildQuery(WDFDEVICE Device,LPGUID Guid,PINTERFACE Interface,PVOID Data
 }
 static NTSTATUS MakeChildren(BUS_CONTEXT *b) {
     unsigned i;NTSTATUS status;WDF_QUERY_INTERFACE_CONFIG query;
+    if(b->Children[0] && b->Children[1]) {
+        for(i=0;i<2;i++) {
+            status=CenPlatformProviderBindRadio(&b->Provider,i+1,WdfDeviceWdmGetDeviceObject(b->Children[i]));
+            if(!NT_SUCCESS(status))return status;
+        }
+        return STATUS_SUCCESS;
+    }
     for(i=0;i<2;i++) {
         PWDFDEVICE_INIT init=WdfPdoInitAllocate(b->Device);WDF_OBJECT_ATTRIBUTES a;WDF_PDO_EVENT_CALLBACKS callbacks;
         UNICODE_STRING id,instance;CHILD_CONTEXT *c;
@@ -493,7 +500,14 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     if(b->ResourcesHeld)return STATUS_INVALID_DEVICE_STATE;
     /* A completed stop (resources released) may be followed by a new start on
      * the same device object, e.g. a PnP stop/start; it starts clean. */
-    if(b->Closing){BusMark(b,0x30,STATUS_SUCCESS);b->Closing=FALSE;(void)InterlockedExchange(&b->RecoveryRequested,0);}
+    if(b->Closing){
+        BusMark(b,0x30,STATUS_SUCCESS);
+        b->Closing=FALSE;
+        b->InitialDrain=FALSE;
+        b->ColdAdmitted=FALSE;
+        b->Suspended=FALSE;
+        (void)InterlockedExchange(&b->RecoveryRequested,0);
+    }
     count=WdfCmResourceListGetCount(Translated);
     if(count<6 || count>24 || WdfCmResourceListGetCount(Raw)!=count)return STATUS_DEVICE_CONFIGURATION_ERROR;
     for(i=0;i<count;i++) {
