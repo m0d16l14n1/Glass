@@ -611,6 +611,263 @@ static void test_wake_reload(void)
           "W3 the boot settles the id; the notice stays owed");
 }
 
+/* -- a lock hold (ntasi_smc_wake_sync) against a fake driver ------------- */
+
+enum fake_call { CALL_OP7 = 1, CALL_BOOT, CALL_ID, CALL_WRITE, CALL_DELAY };
+
+struct fake_driver {
+    uint64_t shmem;         /* 0: session down */
+    uint64_t next_shmem;    /* what a boot gives */
+    uint64_t words[8];      /* op 7 answers, in turn; the last repeats */
+    size_t word_count;
+    size_t word_next;
+    bool boot_ok;
+    unsigned write_fails;   /* this many writes fail first */
+    struct {
+        enum fake_call call;
+        uint64_t a;
+        uint64_t b;
+    } log[32];
+    size_t n;
+};
+
+static void fake_log(struct fake_driver *d, enum fake_call call, uint64_t a, uint64_t b)
+{
+    check(d->n < 32, "fake log space");
+    d->log[d->n].call = call;
+    d->log[d->n].a = a;
+    d->log[d->n].b = b;
+    d->n++;
+}
+
+static uint64_t fake_smc_buffer(void *ctx, uint64_t pa)
+{
+    struct fake_driver *d = ctx;
+    uint64_t word;
+
+    fake_log(d, CALL_OP7, pa, 0);
+    if (d->word_count == 0)
+        return 0;
+    word = d->words[d->word_next < d->word_count ? d->word_next : d->word_count - 1];
+    d->word_next++;
+    return pa ? word : 0;
+}
+
+static uint64_t fake_shmem(void *ctx)
+{
+    return ((struct fake_driver *)ctx)->shmem;
+}
+
+static bool fake_boot(void *ctx)
+{
+    struct fake_driver *d = ctx;
+
+    fake_log(d, CALL_BOOT, 0, 0);
+    d->shmem = d->boot_ok ? d->next_shmem : 0;
+    return d->boot_ok;
+}
+
+static bool fake_set_next_id(void *ctx, uint8_t id)
+{
+    fake_log(ctx, CALL_ID, id, 0);
+    return true;
+}
+
+static bool fake_write_u32(void *ctx, uint32_t key, uint32_t value)
+{
+    struct fake_driver *d = ctx;
+
+    fake_log(d, CALL_WRITE, key, value);
+    if (d->write_fails) {
+        d->write_fails--;
+        return false;
+    }
+    return true;
+}
+
+static void fake_delay_ms(void *ctx, uint32_t ms)
+{
+    fake_log(ctx, CALL_DELAY, ms, 0);
+}
+
+static const struct ntasi_smc_wake_ops fake_ops = {
+    .smc_buffer = fake_smc_buffer,
+    .shmem = fake_shmem,
+    .boot = fake_boot,
+    .set_next_id = fake_set_next_id,
+    .write_u32 = fake_write_u32,
+    .delay_ms = fake_delay_ms,
+};
+
+static void fake_reset(struct fake_driver *d, uint64_t shmem)
+{
+    memset(d, 0, sizeof(*d));
+    d->shmem = shmem;
+    d->next_shmem = shmem + 0x4000u;
+    d->boot_ok = true;
+}
+
+static void fake_words(struct fake_driver *d, uint64_t a, uint64_t b)
+{
+    d->words[0] = a;
+    d->words[1] = b;
+    d->word_count = 2;
+    d->word_next = 0;
+}
+
+static bool logged(const struct fake_driver *d, size_t i, enum fake_call call, uint64_t a,
+                   uint64_t b)
+{
+    return i < d->n && d->log[i].call == call && d->log[i].a == a && d->log[i].b == b;
+}
+
+static void test_sync_registration(void)
+{
+    struct ntasi_smc_wake w;
+    struct fake_driver d;
+
+    /* W13: nothing to register while the session is down. */
+    ntasi_smc_wake_init(&w);
+    fake_reset(&d, 0);
+    fake_words(&d, wake_word(0, 0, 0), wake_word(0, 0, 0));
+    ntasi_smc_wake_booted(&w);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    check(d.n == 0 && !w.registered, "W13 no op 7 without a session");
+
+    /* W3: the first hold with a session registers it, once. */
+    d.shmem = 0x30de70000u;
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    check(d.n == 1 && logged(&d, 0, CALL_OP7, 0x30de70000u, 0), "W3 registered at the next hold");
+    check(w.registered && ntasi_smc_wake_may_vote(&w, true, false), "W3 accepted: votes");
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    check(d.n == 1, "W13 one op 7 per boot, not per hold");
+
+    /* W4: cold means look again, with the same buffer. */
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, true);
+    check(d.n == 2 && logged(&d, 1, CALL_OP7, 0x30de70000u, 0), "W4 cold registers again");
+
+    /* W13: an Aura without op 7 is asked once per boot, and never voted for. */
+    ntasi_smc_wake_init(&w);
+    fake_reset(&d, 0x30de70000u);
+    ntasi_smc_wake_booted(&w);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    check(d.n == 1 && !w.registered && !ntasi_smc_wake_may_vote(&w, true, false),
+          "W3, W13 old Aura: asked once, no vote");
+    ntasi_smc_wake_ask(&w);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    check(d.n == 2, "W13 a gate bound later asks again");
+
+    /* W12: nothing asks without a reason. */
+    ntasi_smc_wake_init(&w);
+    fake_reset(&d, 0x30de70000u);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    check(d.n == 0 && !ntasi_smc_wake_may_vote(&w, true, false), "W12 never asked: no op 7");
+    ntasi_smc_wake_sync(NULL, &fake_ops, &d, true);
+    ntasi_smc_wake_sync(&w, NULL, &d, true);
+    check(d.n == 0, "NULL state or ops");
+}
+
+static void test_sync_wake(void)
+{
+    struct ntasi_smc_wake w;
+    struct fake_driver d;
+
+    /* W7, W8: a clean sleep with both notices owed, in Linux's order. */
+    ntasi_smc_wake_init(&w);
+    fake_reset(&d, 0x30de70000u);
+    fake_words(&d, wake_word(0, 0, 0), wake_word(1, WARNED | PMVC, 5));
+    ntasi_smc_wake_booted(&w);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, true);
+    check(d.n == 6, "W7, W8 five steps after the sleep");
+    check(logged(&d, 1, CALL_OP7, 0x30de70000u, 0), "W4 op 7 first");
+    check(logged(&d, 2, CALL_ID, 5, 0), "W7 then the id");
+    check(logged(&d, 3, CALL_WRITE, NTASI_SMC_KEY_MBSE, NTASI_SMC_MBSE_WAKA), "W8 waka");
+    check(logged(&d, 4, CALL_DELAY, NTASI_SMC_WAKE_PMVC_DELAY_MS, 0), "W8 15 ms");
+    check(logged(&d, 5, CALL_WRITE, NTASI_SMC_KEY_PMVC, NTASI_SMC_PMVC_WAKE), "W8 pmVC");
+    check(ntasi_smc_wake_may_vote(&w, true, false), "W10 votes when done");
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, true);
+    check(d.n == 7, "W5 a latched word is read, not acted on again");
+
+    /* W6: LATE boots the session once and registers the new buffer as fresh. */
+    ntasi_smc_wake_init(&w);
+    fake_reset(&d, 0x30de70000u);
+    fake_words(&d, wake_word(0, 0, 0), wake_word(1, LATE | WARNED, 3));
+    ntasi_smc_wake_booted(&w);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, true);
+    check(d.n == 5, "W6 four steps after a LATE sleep");
+    check(logged(&d, 2, CALL_BOOT, 0, 0), "W6 restart");
+    check(logged(&d, 3, CALL_OP7, 0x30de74000u, 0), "W6 the new buffer registered");
+    check(logged(&d, 4, CALL_WRITE, NTASI_SMC_KEY_MBSE, NTASI_SMC_MBSE_WAKA),
+          "W6, W8 waka after, and no id after a boot");
+    check(ntasi_smc_wake_may_vote(&w, true, false), "W6 votes when done");
+
+    /* W14: the restart's boot fails: no second try, no vote; the next boot is fresh. */
+    ntasi_smc_wake_init(&w);
+    fake_reset(&d, 0x30de70000u);
+    fake_words(&d, wake_word(0, 0, 0), wake_word(1, LATE | PMVC, 3));
+    ntasi_smc_wake_booted(&w);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    d.boot_ok = false;
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, true);
+    check(d.n == 4 && logged(&d, 2, CALL_BOOT, 0, 0), "W14 one boot tried");
+    check(logged(&d, 3, CALL_OP7, 0, 0), "W14 the dead session's buffer is taken back");
+    check(!ntasi_smc_wake_may_vote(&w, false, false) && !w.registered,
+          "W14 down and unregistered after a failed restart");
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, true);
+    check(d.n == 4, "W14 no second restart, nothing without a session");
+    d.shmem = 0x30de78000u; /* ensure-session booted it */
+    ntasi_smc_wake_booted(&w);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    check(d.n == 7 && logged(&d, 4, CALL_OP7, 0x30de78000u, 0) && logged(&d, 5, CALL_DELAY, 15, 0) &&
+              logged(&d, 6, CALL_WRITE, NTASI_SMC_KEY_PMVC, NTASI_SMC_PMVC_WAKE),
+          "W14 the next boot registers fresh and sends what is owed");
+}
+
+static void test_sync_failures(void)
+{
+    struct ntasi_smc_wake w;
+    struct fake_driver d;
+
+    /* W8: a failed waka stops the hold; the next hold tries it again, then pmVC. */
+    ntasi_smc_wake_init(&w);
+    fake_reset(&d, 0x30de70000u);
+    fake_words(&d, wake_word(0, 0, 0), wake_word(1, LATE | WARNED | PMVC, 0));
+    ntasi_smc_wake_booted(&w);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    d.word_next = 1;
+    ntasi_smc_wake_booted(&w); /* a fresh registration: no restart */
+    d.write_fails = 1;
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    check(d.n == 3 && logged(&d, 2, CALL_WRITE, NTASI_SMC_KEY_MBSE, NTASI_SMC_MBSE_WAKA),
+          "W8 a failed waka ends the hold");
+    check(!ntasi_smc_wake_may_vote(&w, true, false), "W10 no vote with waka owed");
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    check(d.n == 6 && logged(&d, 3, CALL_WRITE, NTASI_SMC_KEY_MBSE, NTASI_SMC_MBSE_WAKA) &&
+              logged(&d, 4, CALL_DELAY, 15, 0) &&
+              logged(&d, 5, CALL_WRITE, NTASI_SMC_KEY_PMVC, NTASI_SMC_PMVC_WAKE),
+          "W8 the next hold finishes, no op 7 needed");
+
+    /* W9: three failures and the driver is stuck: nothing more is sent, ever. */
+    ntasi_smc_wake_init(&w);
+    fake_reset(&d, 0x30de70000u);
+    fake_words(&d, wake_word(2, WARNED | PMVC, 0), wake_word(2, WARNED | PMVC, 0));
+    ntasi_smc_wake_booted(&w);
+    d.write_fails = 10;
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, false);
+    check(w.stuck && d.n == 4, "W9 three tries, then stuck");
+    ntasi_smc_wake_sync(&w, &fake_ops, &d, true);
+    check(d.n == 5 && logged(&d, 4, CALL_OP7, 0x30de70000u, 0),
+          "W9 stuck: a cold hold reads the word and sends nothing");
+    check(!ntasi_smc_wake_may_vote(&w, true, false), "W9 stuck never votes");
+}
+
 int main(void)
 {
     test_key_map();
@@ -628,6 +885,9 @@ int main(void)
     test_wake_late();
     test_wake_failures();
     test_wake_reload();
+    test_sync_registration();
+    test_sync_wake();
+    test_sync_failures();
     printf("AppleSmcGpioCore: pin/key policy contract passed\n");
     return 0;
 }

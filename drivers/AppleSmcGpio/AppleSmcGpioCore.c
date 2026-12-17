@@ -535,3 +535,79 @@ bool ntasi_smc_wake_may_vote(const struct ntasi_smc_wake *w, bool session_up, bo
     return w->registered && session_up && !answer_owed && !w->stuck && !w->restart &&
            !w->next_id_owed && !w->waka && !w->pmvc;
 }
+
+void ntasi_smc_wake_booted(struct ntasi_smc_wake *w)
+{
+    if (!w)
+        return;
+    w->fresh = true;
+    w->ask = true;
+}
+
+void ntasi_smc_wake_ask(struct ntasi_smc_wake *w)
+{
+    if (w)
+        w->ask = true;
+}
+
+/* W3, W13: op 7 with the session's buffer; nothing while the session is down. */
+static void ntasi_smc_wake_register(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops,
+                                    void *ctx)
+{
+    uint64_t pa = ops->shmem(ctx);
+
+    if (pa == 0)
+        return;
+    w->ask = false;
+    ntasi_smc_wake_word(w, ops->smc_buffer(ctx, pa), w->fresh);
+    w->fresh = false;
+}
+
+void ntasi_smc_wake_sync(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops, void *ctx,
+                         bool cold)
+{
+    enum ntasi_smc_wake_action action;
+    bool ok;
+
+    if (!w || !ops)
+        return;
+    if (cold || w->ask)
+        ntasi_smc_wake_register(w, ops, ctx);
+
+    while ((action = ntasi_smc_wake_next(w)) != NTASI_SMC_WAKE_NONE) {
+        if (ops->shmem(ctx) == 0)
+            return; /* W14 */
+        switch (action) {
+        case NTASI_SMC_WAKE_RESTART:
+            ntasi_smc_wake_done(w, action, true); /* W6: before it is tried */
+            ntasi_smc_wake_booted(w);
+            if (!ops->boot(ctx)) {
+                (void)ops->smc_buffer(ctx, 0); /* W14 */
+                ntasi_smc_wake_unregistered(w);
+                return;
+            }
+            ntasi_smc_wake_register(w, ops, ctx);
+            break;
+        case NTASI_SMC_WAKE_NEXT_ID:
+            ok = ops->set_next_id(ctx, w->next_id);
+            ntasi_smc_wake_done(w, action, ok);
+            break;
+        case NTASI_SMC_WAKE_WAKA:
+            ok = ops->write_u32(ctx, NTASI_SMC_KEY_MBSE, NTASI_SMC_MBSE_WAKA);
+            ntasi_smc_wake_done(w, action, ok);
+            if (!ok)
+                return; /* W8, W9: the next hold tries again */
+            break;
+        case NTASI_SMC_WAKE_PMVC:
+            ops->delay_ms(ctx, NTASI_SMC_WAKE_PMVC_DELAY_MS);
+            ok = ops->write_u32(ctx, NTASI_SMC_KEY_PMVC, NTASI_SMC_PMVC_WAKE);
+            ntasi_smc_wake_done(w, action, ok);
+            if (!ok)
+                return;
+            break;
+        case NTASI_SMC_WAKE_NONE:
+        default:
+            return;
+        }
+    }
+}

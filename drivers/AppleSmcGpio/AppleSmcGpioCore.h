@@ -391,6 +391,12 @@ uint32_t ntasi_smc_fan_slew_rpm(uint32_t current_rpm,
  *      sends on every resume.
  * W12. No gate (no PEP, an Aura without the SoC sleep) or a gate of another version: no HVC is
  *      made, nothing is registered, the driver runs as before.
+ * W13. The gate binds after the session booted, or the session is down when the driver looks:
+ *      the driver registers at the first hold that has both, and asks op 7 once per boot (an Aura
+ *      without op 7 answers 0 every time; asking at every hold would be an HVC per command).
+ * W14. The restart's boot fails: the session stays down, and the driver registers 0 so Aura holds
+ *      no dead session's buffer; no vote.  The restart is not tried again for that sleep, nothing
+ *      owed is sent without a session, and the next boot registers as fresh.
  *
  * Pure state, no locking: the driver calls everything below under its SMC lock.
  */
@@ -431,6 +437,8 @@ struct ntasi_smc_wake {
     bool pmvc;          /* W8, owed */
     uint32_t failures;  /* W9: for this sleep */
     bool stuck;         /* W9 */
+    bool ask;           /* W13: register at the next hold */
+    bool fresh;         /* W6, W7: the session booted since it last registered */
 };
 
 /* W12: a driver static starts zeroed; this is the same. */
@@ -454,5 +462,34 @@ void ntasi_smc_wake_done(struct ntasi_smc_wake *w, enum ntasi_smc_wake_action ac
 
 /* W1, W2, W3, W9, W10: may the SMC role say "down" now. */
 bool ntasi_smc_wake_may_vote(const struct ntasi_smc_wake *w, bool session_up, bool answer_owed);
+
+/* W3, W13: the driver booted its session (start, ensure-session): register it at the next hold. */
+void ntasi_smc_wake_booted(struct ntasi_smc_wake *w);
+
+/* W13: the gate was bound: register at the next hold. */
+void ntasi_smc_wake_ask(struct ntasi_smc_wake *w);
+
+/* What a lock hold needs of the driver; all called under its SMC lock. */
+struct ntasi_smc_wake_ops {
+    /* The gate's op 7: registers @pa (0: none), returns Aura's word. */
+    uint64_t (*smc_buffer)(void *ctx, uint64_t pa);
+    /* The session's buffer, 0 while it is down. */
+    uint64_t (*shmem)(void *ctx);
+    /* W6: stop the session and boot it again; true when it is up. */
+    bool (*boot)(void *ctx);
+    /* W7 */
+    bool (*set_next_id)(void *ctx, uint8_t id);
+    /* W8 */
+    bool (*write_u32)(void *ctx, uint32_t key, uint32_t value);
+    void (*delay_ms)(void *ctx, uint32_t ms);
+};
+
+/*
+ * W4, W6..W9, W13, W14: first in every hold of the driver's SMC lock, after the gate's member check.
+ * @cold: that check says the SoC slept since the vote.  Registers when it must, then does what is
+ * owed, in order, until something fails (tried again at the next hold).
+ */
+void ntasi_smc_wake_sync(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops, void *ctx,
+                         bool cold);
 
 #endif
