@@ -623,3 +623,23 @@ bool ntasi_smc_wake_release(struct ntasi_smc_wake *w, const struct ntasi_smc_wak
         ntasi_smc_wake_sync(w, ops, ctx, false); /* W15 */
     return ntasi_smc_wake_may_vote(w, session_up, answer_owed); /* W16 */
 }
+
+struct ntasi_smc_thermal_cadence ntasi_smc_thermal_cadence(const struct ntasi_smc_thermal_poll *p)
+{
+    struct ntasi_smc_thermal_cadence c = {NTASI_SMC_THERMAL_POLL_MS, 0u};
+
+    if (p == NULL)
+        return c;
+    if (p->hot) {
+        c.due_ms = NTASI_SMC_THERMAL_HOT_POLL_MS; /* T1 */
+        return c;
+    }
+    if (!p->read_ok || p->hotspot_decic >= NTASI_SMC_FAN_START_DECIC || p->critical_streak != 0u)
+        return c; /* T1 */
+    if (p->fan_manual)
+        return c; /* T2 */
+    if (!p->epoch || !p->role_up)
+        return c; /* T3 */
+    c.no_wake_ms = NTASI_SMC_THERMAL_NO_WAKE_MS;
+    return c;
+}

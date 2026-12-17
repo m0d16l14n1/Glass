@@ -918,6 +918,76 @@ static void test_sync_release(void)
           "W4 the next hold with a session reads the word and sends what is owed");
 }
 
+static struct ntasi_smc_thermal_poll cool_standby(void)
+{
+    struct ntasi_smc_thermal_poll p = {
+        .read_ok = true, .hot = false, .hotspot_decic = 450, .critical_streak = 0u,
+        .fan_manual = false, .epoch = true, .role_up = true,
+    };
+    return p;
+}
+
+static bool stretched(struct ntasi_smc_thermal_poll p)
+{
+    struct ntasi_smc_thermal_cadence c = ntasi_smc_thermal_cadence(&p);
+
+    return c.no_wake_ms != 0u;
+}
+
+static void test_thermal_cadence(void)
+{
+    struct ntasi_smc_thermal_poll p = cool_standby();
+    struct ntasi_smc_thermal_cadence c = ntasi_smc_thermal_cadence(&p);
+    unsigned bits;
+
+    check(c.due_ms == NTASI_SMC_THERMAL_POLL_MS && c.no_wake_ms == NTASI_SMC_THERMAL_NO_WAKE_MS,
+          "cool in standby: 2 s due, no-wake tolerance");
+    check(NTASI_SMC_THERMAL_POLL_MS + NTASI_SMC_THERMAL_NO_WAKE_MS <= 30000u &&
+              NTASI_SMC_THERMAL_POLL_MS + NTASI_SMC_THERMAL_NO_WAKE_MS > 10000u,
+          "T5 bounded, and past Aura's 10 s alarm minimum");
+
+    /* T1 */
+    p = cool_standby(); p.read_ok = false;
+    check(!stretched(p), "T1 no sensor read");
+    p = cool_standby(); p.hot = true;
+    c = ntasi_smc_thermal_cadence(&p);
+    check(c.due_ms == NTASI_SMC_THERMAL_HOT_POLL_MS && c.no_wake_ms == 0u, "T1 hot: 1 s, no tolerance");
+    p = cool_standby(); p.hotspot_decic = NTASI_SMC_FAN_START_DECIC;
+    check(!stretched(p), "T1 at the fan's start line");
+    p.hotspot_decic = NTASI_SMC_FAN_START_DECIC - 1;
+    check(stretched(p), "T1 just below the fan's start line");
+    p = cool_standby(); p.critical_streak = 1u;
+    check(!stretched(p), "T1 critical streak counting");
+    /* T2 */
+    p = cool_standby(); p.fan_manual = true;
+    check(!stretched(p), "T2 the driver moves a fan");
+    /* T3 */
+    p = cool_standby(); p.epoch = false;
+    c = ntasi_smc_thermal_cadence(&p);
+    check(c.due_ms == NTASI_SMC_THERMAL_POLL_MS && c.no_wake_ms == 0u, "T3 no epoch: today's cadence");
+    p = cool_standby(); p.role_up = false;
+    check(!stretched(p), "T3 the role cannot vote");
+    c = ntasi_smc_thermal_cadence(NULL);
+    check(c.due_ms == NTASI_SMC_THERMAL_POLL_MS && c.no_wake_ms == 0u, "T3 NULL: today's cadence");
+
+    /* T3, T4 over every mix: the due time is today's, a tolerance only with all of it */
+    for (bits = 0u; bits < 128u; bits++) {
+        p.read_ok = (bits & 1u) != 0u;
+        p.hot = (bits & 2u) != 0u;
+        p.hotspot_decic = (bits & 4u) ? 900 : -50;
+        p.critical_streak = (bits & 8u) ? 2u : 0u;
+        p.fan_manual = (bits & 16u) != 0u;
+        p.epoch = (bits & 32u) != 0u;
+        p.role_up = (bits & 64u) != 0u;
+        c = ntasi_smc_thermal_cadence(&p);
+        check(c.due_ms == (p.hot ? NTASI_SMC_THERMAL_HOT_POLL_MS : NTASI_SMC_THERMAL_POLL_MS),
+              "T4 the due time never moves");
+        check((c.no_wake_ms != 0u) == (bits == (1u | 32u | 64u)),
+              "T1..T3 a tolerance only when cool, read, fanless, in standby, with the role up");
+        check(c.no_wake_ms == 0u || c.no_wake_ms == NTASI_SMC_THERMAL_NO_WAKE_MS, "T5 one bound");
+    }
+}
+
 int main(void)
 {
     test_key_map();
@@ -939,6 +1009,7 @@ int main(void)
     test_sync_wake();
     test_sync_failures();
     test_sync_release();
+    test_thermal_cadence();
     printf("AppleSmcGpioCore: pin/key policy contract passed\n");
     return 0;
 }

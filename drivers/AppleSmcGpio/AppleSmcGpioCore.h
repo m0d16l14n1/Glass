@@ -504,4 +504,53 @@ void ntasi_smc_wake_sync(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_o
 bool ntasi_smc_wake_release(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops, void *ctx,
                             bool session_up, bool answer_owed);
 
+/*
+ * The thermal watchdog's cadence.  It polls the SMC's sensors every 2 s (1 s when hot), and a
+ * Windows timer 2 s away is a guest timer 2 s away: Aura sleeps the SoC only with the nearest one
+ * at least 10 s out (its alarm minimum), so the watchdog alone would keep the SoC up for good.
+ * While Windows stands by and nothing is warm, the wait's timer may instead be a no-wake one with
+ * a tolerance of NTASI_SMC_THERMAL_NO_WAKE_MS.  Windows documents the tolerance as applying only
+ * while the processor is in a low-power state (whether one idle core is enough is not known), so
+ * an awake system is expected, not proven, to keep the 2 s cadence.  The safety rests on two
+ * things only: the tolerance is given only when the last poll was cool, and no poll is more than
+ * about 30 s after the one before.  The GPU, the display or charging can warm the machine while
+ * the processors are idle; the bound covers that.  Ways this can go wrong:
+ *
+ * T1. Not provably cool: no curve sensor answered, the poll is hot, the hotspot is at the fan's
+ *     start line or above, or a critical streak is counting.  Today's cadence, no tolerance.
+ * T2. The driver moves a fan (its curve is active): the fan needs every poll.  No tolerance.
+ * T3. No standby: no gate, no epoch, or the SMC role cannot vote (not registered with Aura, or
+ *     stuck), so no SoC sleep can come of it.  Today's cadence exactly: a set without the PEP's
+ *     gate, as deployed now, behaves as before.
+ * T4. A poll comes later while the machine works.  The due time never moves: only the no-wake
+ *     tolerance is added, and it is bounded (T5).
+ * T5. The no-wake timer never fires (a Windows that defers it past its tolerance, or a failed
+ *     set).  The driver's wait also ends on its own timeout at due + tolerance + 1 s.
+ * T6. A long gap feeds the fan curve a long step: dt is clamped to 10 s already.
+ * T7. The driver stops: the wait also ends on the stop event, and the timer is deleted, waiting
+ *     for its callback, before the thread ends.
+ * T8. The timer object cannot be allocated: no tolerance, today's cadence.
+ */
+#define NTASI_SMC_THERMAL_POLL_MS     2000u
+#define NTASI_SMC_THERMAL_HOT_POLL_MS 1000u
+#define NTASI_SMC_THERMAL_NO_WAKE_MS  28000u /* T5: at most 30 s between polls */
+
+struct ntasi_smc_thermal_poll {
+    bool read_ok;             /* T1: a curve sensor answered */
+    bool hot;                 /* T1 */
+    int32_t hotspot_decic;    /* T1 */
+    uint32_t critical_streak; /* T1 */
+    bool fan_manual;          /* T2 */
+    bool epoch;               /* T3: the gate is bound and a standby epoch is on */
+    bool role_up;             /* T3: registered with Aura and not stuck */
+};
+
+struct ntasi_smc_thermal_cadence {
+    uint32_t due_ms;
+    uint32_t no_wake_ms; /* 0: an ordinary wait */
+};
+
+/* T1..T4; NULL: today's cadence. */
+struct ntasi_smc_thermal_cadence ntasi_smc_thermal_cadence(const struct ntasi_smc_thermal_poll *p);
+
 #endif
