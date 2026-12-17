@@ -343,9 +343,10 @@ typedef struct _NTASI_AOP_T8152_STATE {
     PVOID              SleepGateRegistration;
     PVOID              SleepDisplayRegistration;
     volatile LONG      SleepDisplayOn;     /* GUID_CONSOLE_DISPLAY_STATE != 0; 1 until told */
-    BOOLEAN            SleepEnabled;       /* S14: driver key SocSleep, J813 only */
+    BOOLEAN            SleepEnabled;       /* S14: driver key SocSleep, T8142 profile */
     BOOLEAN            SleepClosing;       /* release: no more kicks (under SleepLock) */
     BOOLEAN            SleepAmpsBack;      /* S11: amps were up, nothing latched */
+    BOOLEAN            SleepSensorResync;  /* S10: fail the next sensor poll once (CtrlLock) */
     ULONG              SleepAnswers;       /* S13: bit (ep - 0x20) answered; ..._ANSWER_AP */
     ULONG              ApPwrState;         /* the state the last 0xB answer named */
     ULONG              SleepLastResult;    /* enum ntasi_aop_sleep_result of the last stop */

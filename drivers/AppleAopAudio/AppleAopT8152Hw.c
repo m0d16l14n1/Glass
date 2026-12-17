@@ -3615,6 +3615,7 @@ static VOID T8152SleepWake(PNTASI_AOP_T8152_STATE State)
     if (cold)
         State->SleepColdWakes++;
     if (w == NTASI_AOP_WAKE_WARM) {
+        State->SleepSensorResync = TRUE;
         T8152SleepAmpsBackLocked(State);
         if (cold && State->JackCodecReady) {
             /* S16: the codec may have lost power; the user's volume is applied at playback. */
@@ -5364,11 +5365,14 @@ NTSTATUS AppleAopT8152SensorPollReports(PNTASI_AOP_T8152_STATE State,
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
     /*
-     * S10: refused while the AOP sleeps, so the sensors client takes the failure as a lost broker
-     * and, after the wake, waits for Ready and configures its sensors again. A success with no
-     * reports would leave the configure calls it made during the sleep unanswered.
+     * S10: refused while the AOP sleeps, and once more after each wake. The sensors client takes
+     * the failure as a lost broker: it waits for Ready and configures its sensors again. Without
+     * the extra failure, configure calls refused just before the wake would never be repeated.
      */
-    if (State->AopBooted && !ntasi_aop_sleep_broker_allowed(&State->Sleep)) {
+    if (State->AopBooted &&
+        (!ntasi_aop_sleep_broker_allowed(&State->Sleep) || State->SleepSensorResync)) {
+        if (ntasi_aop_sleep_broker_allowed(&State->Sleep))
+            State->SleepSensorResync = FALSE;
         WdfWaitLockRelease(State->CtrlLock);
         return STATUS_DEVICE_NOT_READY;
     }
