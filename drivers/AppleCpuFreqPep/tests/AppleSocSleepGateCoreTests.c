@@ -169,8 +169,9 @@ test_required_from_adt(void)
     CHECK(AppleSocSleepGateRequired(~0ull) == APPLE_SOC_ROLE_ALL);
     setup(~0ull);
     CHECK(gate.Required == APPLE_SOC_ROLE_ALL);
-    CHECK(gate.Version == APPLE_SOC_SLEEP_GATE_VERSION && APPLE_SOC_SLEEP_GATE_VERSION == 2u);
+    CHECK(gate.Version == APPLE_SOC_SLEEP_GATE_VERSION && APPLE_SOC_SLEEP_GATE_VERSION == 3u);
     CHECK(gate.SmcBuffer == NULL); /* 22: the PEP sets it, as the other functions */
+    CHECK(gate.MtpApPower == NULL); /* 23 */
     CHECK(gate.Size == sizeof(APPLE_SOC_SLEEP_GATE));
 }
 
@@ -404,9 +405,62 @@ test_exit_forgets(void)
     CHECK(aura.allowed && aura.op4 == 2);
 }
 
+/* 24: "told last" is every other role down, in an epoch that could allow, and nothing less. */
+static void
+test_others_down(void)
+{
+    const enum apple_soc_sleep_role mtp = APPLE_SOC_ROLE_MTP;
+    uint64_t bit = APPLE_SOC_ROLE_BIT(APPLE_SOC_ROLE_MTP);
+    unsigned r;
+
+    setup(APPLE_SOC_ROLE_ALL);
+    CHECK(!AppleSocSleepGateOthersDown(NULL, mtp));
+    gate.Down = APPLE_SOC_ROLE_ALL & ~bit;
+    CHECK(!AppleSocSleepGateOthersDown(&gate, mtp)); /* no epoch */
+    enter();
+    CHECK(gate.Down == 0);
+    CHECK(!AppleSocSleepGateOthersDown(&gate, mtp));
+    for (r = 0; r < APPLE_SOC_ROLE_COUNT; r++) {
+        if (r == (unsigned)mtp)
+            continue;
+        CHECK(!AppleSocSleepGateOthersDown(&gate, mtp));
+        gens[r] = AppleSocSleepGateDown(&gate, (enum apple_soc_sleep_role)r);
+    }
+    CHECK(AppleSocSleepGateOthersDown(&gate, mtp));
+    CHECK(aura.op4 == 0); /* asking allows nothing */
+    CHECK(!AppleSocSleepGateOthersDown(&gate, APPLE_SOC_ROLE_ANS)); /* the MTP is up */
+    CHECK(!AppleSocSleepGateOthersDown(&gate, APPLE_SOC_ROLE_COUNT));
+    (void)AppleSocSleepGateDown(&gate, mtp);
+    CHECK(AppleSocSleepGateOthersDown(&gate, mtp)); /* its own vote changes nothing */
+    (void)AppleSocSleepGateUp(&gate, APPLE_SOC_ROLE_SMC, gens[APPLE_SOC_ROLE_SMC]);
+    CHECK(!AppleSocSleepGateOthersDown(&gate, mtp));
+    (void)AppleSocSleepGateDown(&gate, APPLE_SOC_ROLE_SMC);
+    CHECK(AppleSocSleepGateOthersDown(&gate, mtp));
+    exit_epoch();
+    CHECK(!AppleSocSleepGateOthersDown(&gate, mtp));
+
+    /* An Aura without op 6 never allows, so nobody is told to stop for it. */
+    setup(APPLE_SOC_ROLE_ALL);
+    aura.has_generation = 0;
+    enter();
+    all_down();
+    CHECK(!AppleSocSleepGateOthersDown(&gate, mtp));
+
+    /* A broken probe requires nothing: that is not "all down". */
+    setup(0);
+    enter();
+    CHECK(!AppleSocSleepGateOthersDown(&gate, mtp));
+    /* An MTP the ADT does not have waits for nothing and is asked for by nobody. */
+    setup(APPLE_SOC_ROLE_ALL & ~bit);
+    enter();
+    all_down();
+    CHECK(!AppleSocSleepGateOthersDown(&gate, mtp));
+}
+
 int
 main(void)
 {
+    test_others_down();
     test_decide_table();
     test_required_from_adt();
     test_allow_after_last_vote_only();

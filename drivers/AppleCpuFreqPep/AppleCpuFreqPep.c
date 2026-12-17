@@ -33,6 +33,7 @@
 #define HV_STANDBY_CTL_ENTER        1ULL
 #define HV_STANDBY_CTL_EXIT         2ULL
 #define HV_STANDBY_CTL_SOC_SMC_BUFFER 7ULL /* x2: the SMC owner's buffer, 0 = none */
+#define HV_STANDBY_CTL_SOC_MTP_AP_POWER 8ULL /* x2: 0 status, 1 idle, 2 on */
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */
 #define HV_DEEP_WFI_ENTER           1ULL
 
@@ -171,7 +172,7 @@ AuraStandbyCtl(ULONGLONG Op)
 #endif
 }
 
-/* AURASTBY with an argument in x2 (op 7). An Aura without the op answers 0. */
+/* AURASTBY with an argument in x2 (ops 7 and 8). An Aura without the op answers 0. */
 static ULONGLONG
 AuraStandbyCtl2(ULONGLONG Op, ULONGLONG Arg)
 {
@@ -1324,6 +1325,14 @@ SocGateSmcBuffer(APPLE_SOC_SLEEP_GATE *Gate, uint64_t Pa)
     return (uint64_t)AuraStandbyCtl2(HV_STANDBY_CTL_SOC_SMC_BUFFER, (ULONGLONG)Pa);
 }
 
+/* Gate failure mode 23: the MTP's AP power notice, passed through. Any IRQL. */
+static uint64_t
+SocGateMtpApPower(APPLE_SOC_SLEEP_GATE *Gate, uint64_t Want)
+{
+    UNREFERENCED_PARAMETER(Gate);
+    return (uint64_t)AuraStandbyCtl2(HV_STANDBY_CTL_SOC_MTP_AP_POWER, (ULONGLONG)Want);
+}
+
 static int
 SocGateAdtCallback(const char *const *Path, const uint32_t *PathLen, uint32_t Depth,
                    const char *PropName, const uint8_t *PropVal, uint32_t PropSize,
@@ -1395,6 +1404,7 @@ SocGatePublish(VOID)
     gSocGate.Revoke = SocGateRevoke;
     gSocGate.Generation = SocGateGeneration;
     gSocGate.SmcBuffer = SocGateSmcBuffer;
+    gSocGate.MtpApPower = SocGateMtpApPower;
     (VOID)SocGateGeneration(&gSocGate);
 
     RtlInitUnicodeString(&name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);

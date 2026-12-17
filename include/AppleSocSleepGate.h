@@ -45,13 +45,22 @@
  *     a kept generation from before the image never equals one after it: cold. The PEP's stale
  *     Sent or EpochActive only hold op 4 back (Aura has no epoch, refuses op 4 anyway) until the
  *     display comes on and the epoch ends; the next epoch starts clean (4).
- * 21. A driver and a PEP built for different gates (version 1 had no SmcBuffer). A member binds
+ * 21. A driver and a PEP built for different gates (version 1 had no SmcBuffer, version 2 no
+ *     MtpApPower). A member binds
  *     only a gate of its own version and at least its size; otherwise it has no gate (9) and the
  *     driver runs as before. Its role then never votes, so the SoC never sleeps (2).
  * 22. The SMC owner's buffer (AURASTBY op 7). Aura sends the SMC's stop and wake on the owner's
  *     session itself, so it needs the buffer the SMC gave that session. SmcBuffer registers it
  *     (0 takes it back) and returns Aura's word; 0, or bit 63 clear, means Aura holds no buffer
  *     and refuses the SoC sleep. AppleSmcGpioCore.h has the owner's side.
+ * 23. The MTP's AP power notice (AURASTBY op 8). Aura holds the MTP's mailbox, AppleMtpHid its
+ *     DockChannel, so the driver asks Aura for the notice through MtpApPower and reads the answer
+ *     from the word it returns, in later calls: Aura never waits in it. 0 is a refusal (no MTP of
+ *     Aura's, no standby epoch, no SoC sleep in this boot), and the driver then does not vote.
+ * 24. A role that must stop last. An idle MTP may not report a key, so it is told only when every
+ *     other role is down: AppleSocSleepGateOthersDown. That is a look, not a lock: another role
+ *     may start right after it. Nothing rests on it; op 4 still needs every vote (1), and the MTP's
+ *     driver looks again while it is idle (AppleMtpSleepCore.h).
  *
  * The protocol, all at PASSIVE_LEVEL except the vote helpers:
  *  - The PEP creates \Callback\AppleSocSleepGate, registers on it, and notifies
@@ -67,7 +76,7 @@
 #include <stdint.h>
 
 #define APPLE_SOC_SLEEP_GATE_CALLBACK_NAME L"\\Callback\\AppleSocSleepGate"
-#define APPLE_SOC_SLEEP_GATE_VERSION       2u
+#define APPLE_SOC_SLEEP_GATE_VERSION       3u
 
 /* Argument1 of ExNotifyCallback; Argument2 is the gate (ANNOUNCE, QUERY) or APPLE_SOC_SLEEP_GATE ** (HELLO). */
 #define APPLE_SOC_SLEEP_GATE_ANNOUNCE ((void *)(uintptr_t)0x47415445u) /* "GATE" */
@@ -120,6 +129,8 @@ struct apple_soc_sleep_gate {
     uint64_t (*Generation)(APPLE_SOC_SLEEP_GATE *Gate);
     /* 22: op 7, the SMC owner's buffer (0: none); returns Aura's word. Any IRQL. */
     uint64_t (*SmcBuffer)(APPLE_SOC_SLEEP_GATE *Gate, uint64_t Pa);
+    /* 23: op 8, the MTP's AP power notice (0 status, 1 idle, 2 on); returns Aura's word. Any IRQL. */
+    uint64_t (*MtpApPower)(APPLE_SOC_SLEEP_GATE *Gate, uint64_t Want);
     /* The PEP's own state below; drivers do not touch it. */
     uint64_t Required;           /* 3 */
     volatile uint32_t EpochActive;
@@ -186,6 +197,23 @@ AppleSocSleepGateDecide(uint64_t Required, uint64_t Down, int EpochActive, int G
     if (!ok && Sent)
         return APPLE_SOC_SLEEP_REVOKE;
     return APPLE_SOC_SLEEP_KEEP;
+}
+
+/*
+ * 24: whether every required role but this one is down, in an epoch whose Aura can sleep the SoC:
+ * this role's vote is the only one missing. Any IRQL.
+ */
+static inline int
+AppleSocSleepGateOthersDown(APPLE_SOC_SLEEP_GATE *Gate, enum apple_soc_sleep_role Role)
+{
+    uint64_t bit;
+
+    if (Gate == 0 || (unsigned)Role >= APPLE_SOC_ROLE_COUNT)
+        return 0;
+    bit = APPLE_SOC_ROLE_BIT(Role);
+    if ((Gate->Required & bit) == 0 || !Gate->EpochActive || !Gate->GenerationValid)
+        return 0;
+    return ((APPLE_SOC_GATE_LOAD64(&Gate->Down) | bit) & Gate->Required) == Gate->Required;
 }
 
 /*

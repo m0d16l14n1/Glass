@@ -602,6 +602,10 @@ test_bind_once(void)
     other.Version = 1u;
     AppleSocSleepMemberQuery(&members[APPLE_SOC_ROLE_ANS], &other);
     CHECK(members[APPLE_SOC_ROLE_ANS].Gate == NULL);
+    /* 21: a version 2 PEP (no MtpApPower). */
+    other.Version = 2u;
+    AppleSocSleepMemberQuery(&members[APPLE_SOC_ROLE_ANS], &other);
+    CHECK(members[APPLE_SOC_ROLE_ANS].Gate == NULL);
     /* 21: this version, but smaller than the member knows it. */
     other.Version = APPLE_SOC_SLEEP_GATE_VERSION;
     other.Size = (uint32_t)sizeof(other) - 8u;
