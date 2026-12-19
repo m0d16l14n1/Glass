@@ -57,6 +57,7 @@ sources=(
     "$driver/AppleMtpBootstrap.c"
     "$driver/AppleMtpHid.c"
     "$driver/AppleTrackpadHaptics.c"
+    "$driver/../AppleSpiHid/AppleTrackpadMouse.c"
     "$driver/../AppleSpiHid/AppleTrackpadPrecision.c"
     "$driver/AppleMtpHidDriver.c"
 )

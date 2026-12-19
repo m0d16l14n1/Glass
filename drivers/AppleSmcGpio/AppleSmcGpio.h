@@ -109,6 +109,9 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     BOOLEAN ThermalThreadStarted;
     KEVENT ThermalStopEvent;
     KEVENT ThermalPollEvent; /* the no-wake timer fired */
+    KEVENT ThermalDisplayWakeEvent;
+    PVOID DisplayStateHandle;
+    volatile LONG DisplayOff;
     PKTHREAD ThermalThread;
     ULONGLONG LastThermalRegWrite100ns;
 } APPLE_SMCGPIO_CONTEXT, *PAPPLE_SMCGPIO_CONTEXT;

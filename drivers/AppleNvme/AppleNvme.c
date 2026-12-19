@@ -3943,6 +3943,7 @@ QuiesceForHibernate(
      * copy can warm-adopt the coprocessor and write hiberfil.sys. */
     Adapter->HardwareReady = FALSE;
     Adapter->HibernateQuiesced = TRUE;
+    Adapter->HibernateQuiesceCount++;
     Adapter->Stopping = FALSE;
     KeMemoryBarrier();
     ANS_LOG("hibernate quiesce: NVMe front-end stopped; RTKit/ASC/SART kept live\n");
@@ -4018,6 +4019,7 @@ RestartAfterPowerDown(
             &Adapter->AdminMemory, &Adapter->IoMemory);
         if (status == NTASI_ANS_CONTROLLER_OK) {
             Adapter->HardwareReady = TRUE;
+            Adapter->HibernateRestartInPlaceCount++;
             if (!Adapter->CrashDumpMode && Adapter->AsyncSlotCount > 0) {
                 Adapter->Controller.ops.synchronize = NvmeSynchronize;
                 InterlockedExchange(&Adapter->AsyncInFlightCount, 0);
@@ -4041,6 +4043,7 @@ RestartAfterPowerDown(
          * ownGrantArmed == FALSE so new-boot firmware grants are untouched.) */
         ntasi_rtkit_runtime_release_buffers(&Adapter->Rtkit);
     }
+    Adapter->HibernateFullStartCount++;
     return StartHardware(Adapter);
 }
 
@@ -4285,11 +4288,13 @@ MapResources(
     } else if ((ULONGLONG)ranges[0].RangeStart.QuadPart ==
                    NTASI_ANS_T6030_ASC_BASE ||
                (ULONGLONG)ranges[0].RangeStart.QuadPart ==
+                   NTASI_ANS_T8122_ASC_BASE ||
+               (ULONGLONG)ranges[0].RangeStart.QuadPart ==
                    NTASI_ANS_T6031_ASC_BASE ||
                (ULONGLONG)ranges[0].RangeStart.QuadPart ==
                    NTASI_ANS_T8103_ASC_BASE) {
         Adapter->NvmeHw = &ntasi_ans_hw_t603x;
-        ANS_LOG("_CRS: T8103/T6030/T6031/T6034 ANS base detected; selected "
+        ANS_LOG("_CRS: T8103/T8122/T6030/T6031/T6034 ANS base detected; selected "
                 "no-+0x24008 UNKNOWN_CTRL register contract\n");
     }
     if (!Adapter->CrashDumpMode) {

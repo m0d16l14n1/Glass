@@ -14,6 +14,7 @@
 #include "AppleMtpSleepCore.h"
 #include "AppleMtpStream.h"
 #include "AppleTrackpadHaptics.h"
+#include "../AppleSpiHid/AppleTrackpadMouse.h"
 #include "../AppleSpiHid/AppleTrackpadPrecision.h"
 #include "../../include/AppleMtpHidIoctl.h"
 #include "../../include/AppleSocSleepGate.h"
@@ -125,6 +126,7 @@ typedef struct _APPLE_MTP_ENDPOINT {
     APPLE_KBD_FN_STATE KeyboardFn;
     UCHAR LastPressedKeys[6];
     APPLE_TRACKPAD_PRECISION_STATE Precision;
+    APPLE_TRACKPAD_MOUSE_STATE Mouse;
     ULONG PrecisionReportsTranslated;
     BOOLEAN PrecisionDimensionsPending;
     BOOLEAN PrecisionDimensionsComplete;
@@ -146,10 +148,16 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     WDFWORKITEM KblWorkItem;
     WDFIOTARGET KblTarget;
     volatile LONG KblPendingDelta;
+    /* Key/trackpad activity for the backlight's idle-off timer: set by the
+     * input path at most once a second, sent by the KBL work item. */
+    volatile LONG KblActivityPending;
+    ULONGLONG KblLastActivity100ns;
     LONG KblRepeatDir;
     ULONGLONG KblRepeatStart100ns;
     WDFTIMER PrecisionDimensionsTimer;
     WDFTIMER OperationTimer;
+    volatile LONG DisplayOff;
+    PVOID DisplayStateHandle;
     APPLE_MTP_TRANSPORT_KIND TransportKind;
     APPLE_MTP_MMIO Irq;
     APPLE_MTP_MMIO Config;
@@ -230,6 +238,8 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     USHORT TapMaxTime100us;
     USHORT TapMaxDistanceRaw;
     BOOLEAN PalmRejectionEnabled;
+    /* WinPE: the trackpad is a relative mouse, not a Precision Touchpad. */
+    BOOLEAN TrackpadMouseMode;
     USHORT PalmClassToolMajor;
     USHORT PalmLargeToolMajor;
     USHORT PalmTouchMajor;

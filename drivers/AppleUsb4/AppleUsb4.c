@@ -19,6 +19,42 @@
 #define USB4_LOG(_lvl, _fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, (_lvl), "AppleUsb4: " _fmt, ##__VA_ARGS__)
 
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kUsb4GuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0,
+    { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static NTSTATUS
+AppleUsb4DisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_USB4_DEVICE_CONTEXT ctx = (PAPPLE_USB4_DEVICE_CONTEXT)Context;
+    ULONG state;
+    LONG off;
+    LONG prev;
+
+    if (ctx == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kUsb4GuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    state = *(const ULONG *)Value;
+    off = (state == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&ctx->DisplayOff, off);
+    if (off != 0) {
+        if (ctx->PollTimer != NULL)
+            WdfTimerStop(ctx->PollTimer, FALSE);
+    } else if (prev != 0 && !ctx->Stopping && ctx->PollTimer != NULL) {
+        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(200));
+    }
+    return STATUS_SUCCESS;
+}
+
 /* -------------------------------------------------------------------------
  * T8142 Hardware Register Definitions
  * ------------------------------------------------------------------------- */
@@ -3617,7 +3653,8 @@ VOID AppleUsb4EvtPollWorkItem(WDFWORKITEM WorkItem)
 VOID AppleUsb4EvtPollTimer(WDFTIMER Timer)
 {
     PAPPLE_USB4_DEVICE_CONTEXT ctx = AppleUsb4GetContext(WdfTimerGetParentObject(Timer));
-    if (!ctx->Stopping && InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0 &&
+    if (!ctx->Stopping &&
+        InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) == 0 &&
         ctx->PollWorkItem) {
         WdfWorkItemEnqueue(ctx->PollWorkItem);
     }
@@ -4172,6 +4209,17 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
         KeInitializeSpinLock(&port->DataRxLock);
     }
 
+    if (ctx->DisplayStateHandle == NULL) {
+        NTSTATUS pwrSt = PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(Device),
+            &kUsb4GuidConsoleDisplayState,
+            AppleUsb4DisplayStateCallback,
+            ctx,
+            &ctx->DisplayStateHandle);
+        if (!NT_SUCCESS(pwrSt))
+            ctx->DisplayStateHandle = NULL;
+    }
+
     USB4_LOG(DPFLTR_INFO_LEVEL, "PrepareHardware OK: chip=0x%x board=0x%x guest_mask=0x%x proxy_usb4=0x%x secs=%u\n",
              ctx->ChipId, ctx->BoardId, ctx->GuestPortMask, ctx->ProxyUsb4PortMask, ctx->HandoffSections);
     return STATUS_SUCCESS;
@@ -4181,6 +4229,11 @@ NTSTATUS AppleUsb4EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
 {
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     PAPPLE_USB4_DEVICE_CONTEXT ctx = AppleUsb4GetContext(Device);
+
+    if (ctx->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(ctx->DisplayStateHandle);
+        ctx->DisplayStateHandle = NULL;
+    }
 
     for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
         PAPPLE_USB4_PORT_STATE port = &ctx->Ports[p];
@@ -4225,45 +4278,42 @@ NTSTATUS AppleUsb4EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
     return STATUS_SUCCESS;
 }
 
-/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
-static const GUID kUsb4ConsoleDisplayState = {
-    0x6fe69556u, 0x704au, 0x47a0u, { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
-};
-
-static NTSTATUS AppleUsb4DisplayCallback(
-    LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context)
+static BOOLEAN Usb4PortLostPowerLocked(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
-    PAPPLE_USB4_DEVICE_CONTEXT ctx = (PAPPLE_USB4_DEVICE_CONTEXT)Context;
-    LONG off;
-
-    if (ctx == NULL || Value == NULL || ValueLength < sizeof(ULONG) ||
-        !IsEqualGUID(SettingGuid, &kUsb4ConsoleDisplayState)) {
-        return STATUS_SUCCESS;
-    }
-    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
-    if (InterlockedExchange(&ctx->DisplayOff, off) != off && ctx->PollTimer) {
-        if (off) {
-            WdfTimerStop(ctx->PollTimer, FALSE);
-        } else if (!ctx->Stopping) {
-            WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(200));
+    if (Ctx->PmgrCioBase != NULL && Ctx->Profile != NULL && Port->PortIndex < APPLE_USB4_MAX_PORTS) {
+        uint32_t slot = Ctx->Profile->PmgrPortSlot[Port->PortIndex];
+        ULONG off = slot * Ctx->Profile->PmgrPortStride + Ctx->Profile->PmgrCioSubOff;
+        if (off + sizeof(uint32_t) <= Ctx->PmgrCioLen) {
+            uint32_t ps = RegRead32(Ctx->PmgrCioBase, off);
+            if ((ps & PMGR_PS_ACTUAL_MASK) != (PMGR_PS_ACTIVE << PMGR_PS_ACTUAL_SHIFT))
+                return TRUE;
         }
     }
-    return STATUS_SUCCESS;
+    if (Port->Cpu != NULL && Port->CpuLen >= APPLE_MXWRAP_CPU_CTRL + sizeof(uint32_t)) {
+        if ((RegRead32(Port->Cpu, APPLE_MXWRAP_CPU_CTRL) & APPLE_MXWRAP_CPU_CTRL_RUN) == 0u)
+            return TRUE;
+    }
+    return FALSE;
 }
 
 NTSTATUS AppleUsb4EvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
-    UNREFERENCED_PARAMETER(PreviousState);
     PAPPLE_USB4_DEVICE_CONTEXT ctx = AppleUsb4GetContext(Device);
-    ctx->Stopping = FALSE;
-    InterlockedExchange(&ctx->DisplayOff, 0);
-    if (ctx->DisplayCbHandle == NULL) {
-        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
-                WdfDeviceWdmGetDeviceObject(Device), &kUsb4ConsoleDisplayState,
-                AppleUsb4DisplayCallback, ctx, &ctx->DisplayCbHandle))) {
-            ctx->DisplayCbHandle = NULL;
+
+    if (PreviousState == WdfPowerDeviceD3) {
+        WdfWaitLockAcquire(ctx->Lock, NULL);
+        for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
+            PAPPLE_USB4_PORT_STATE port = &ctx->Ports[p];
+            if (port->Present && port->State != APPLE_USB4_STATE_OFF &&
+                Usb4PortLostPowerLocked(ctx, port)) {
+                /* Cold power loss (e.g. hybrid sleep) after warm D3: reset port cleanly. */
+                AcioStopPort(ctx, port);
+            }
         }
+        WdfWaitLockRelease(ctx->Lock);
     }
+
+    ctx->Stopping = FALSE;
     if (ctx->PollWorkItem) {
         WdfWorkItemEnqueue(ctx->PollWorkItem);
     }
@@ -4277,11 +4327,6 @@ NTSTATUS AppleUsb4EvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState
 {
     PAPPLE_USB4_DEVICE_CONTEXT ctx = AppleUsb4GetContext(Device);
     ctx->Stopping = TRUE;
-    if (ctx->DisplayCbHandle != NULL) {
-        (VOID)PoUnregisterPowerSettingCallback(ctx->DisplayCbHandle);
-        ctx->DisplayCbHandle = NULL;
-    }
-    InterlockedExchange(&ctx->DisplayOff, 0);
     if (ctx->PollTimer) {
         WdfTimerStop(ctx->PollTimer, TRUE);
     }
@@ -4290,9 +4335,10 @@ NTSTATUS AppleUsb4EvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState
     }
     /* Taking Lock also fences any hardware IOCTL already past its Stopping check. */
     WdfWaitLockAcquire(ctx->Lock, NULL);
-    if (TargetState == WdfPowerDeviceD3) {
-        /* Sleep or hibernate: stop ACIO while it is still powered (README U1-U3).
-         * D3Final is left to ReleaseHardware, which stops every port. */
+    if (TargetState == WdfPowerDeviceD3 &&
+        WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) {
+        /* Hibernate (S4): stop ACIO while it is still powered (README U1-U3).
+         * Warm S0ix preserves live tunnels; D3Final is left to ReleaseHardware. */
         for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
             PAPPLE_USB4_PORT_STATE port = &ctx->Ports[p];
             if (port->Present && port->State != APPLE_USB4_STATE_OFF) {

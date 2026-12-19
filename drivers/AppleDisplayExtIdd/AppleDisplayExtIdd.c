@@ -2,11 +2,11 @@
 /* Jackson Sparks was here.. */
 /*
  * AppleDisplayExtIdd.c -- UMDF 2.33 + IddCx 1.8 Indirect Display Driver
- * for Apple Silicon external DisplayPort (dcpext0/1 / AppleDisplayExt.sys).
+ * for Apple Silicon external DisplayPort (dcpext0 / AppleDisplayExt.sys).
  *
- * Exposes the USB-C DP Alt Mode monitor of each port as a native Windows 11
+ * Exposes the external USB-C DP Alt Mode monitor as a native Windows 11
  * display (Extend / Duplicate), receiving DWM frames rendered by the
- * Apple M5 GPU (AppleAgxWddm.sys) and streaming them to \\.\AppleDisplayExt\<port>
+ * Apple M5 GPU (AppleAgxWddm.sys) and streaming them to \\.\AppleDisplayExt
  * via IOCTL_APPLE_DISPEXT_PRESENT_FRAME.
  */
 
@@ -56,6 +56,9 @@ void * __cdecl memcpy(void *dst, const void *src, size_t len)
     return dst;
 }
 
+static volatile LONG g_ForceWarpFallback = 0;
+static volatile LONG g_ConsecAccessLost = 0;
+
 static VOID IddTrace(_In_ const char *Msg)
 {
     UNREFERENCED_PARAMETER(Msg);
@@ -93,11 +96,8 @@ static const BYTE kDefaultEdid[128] = {
     0x0F, 0x57, 0x21, 0x00, 0x00, 0x1E, 0x00, 0xB8
 };
 
-#define IDD_PORT_COUNT 2u
-
-/* One USB-C port: at most one monitor, with its own hotplug thread. */
-typedef struct _IDD_PORT_CTX {
-    UINT32        Port;
+typedef struct _IDD_ADAPTER_CTX {
+    WDFDEVICE     WdfDevice;
     IDDCX_ADAPTER Adapter;
     IDDCX_MONITOR Monitor;
     UINT32        ActiveWidth;
@@ -112,16 +112,10 @@ typedef struct _IDD_PORT_CTX {
     HANDLE        HotplugStopEvent;
     HANDLE        HotplugThread;
     BYTE          DynamicEdid[128];
-} IDD_PORT_CTX, *PIDD_PORT_CTX;
-
-typedef struct _IDD_ADAPTER_CTX {
-    WDFDEVICE     WdfDevice;
-    IDDCX_ADAPTER Adapter;
-    IDD_PORT_CTX  Ports[IDD_PORT_COUNT];   /* used in the adapter object's context only */
 } IDD_ADAPTER_CTX, *PIDD_ADAPTER_CTX;
 
 typedef struct _IDD_MONITOR_CTX {
-    PIDD_PORT_CTX        PortCtx;
+    PIDD_ADAPTER_CTX     AdapterCtx;
     IDDCX_SWAPCHAIN      SwapChain;
     HANDLE               AvailableEvent;
     HANDLE               StopEvent;
@@ -135,35 +129,22 @@ typedef struct _IDD_MONITOR_CTX {
     HANDLE               DispExtHandle;
     UINT8               *ScaleBuf;
     UINT32               ScaleBufBytes;
+    LUID                 RenderLuid;
+    BOOL                 UsingHardwareGpu;
 } IDD_MONITOR_CTX, *PIDD_MONITOR_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(IDD_ADAPTER_CTX, IddGetAdapterCtx)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(IDD_MONITOR_CTX, IddGetMonitorCtx)
 
-/* EvtIddCxParseMonitorDescription only gets the EDID; its serial number names the port. */
-typedef struct _IDD_MODE_CACHE {
-    APPLE_DISPEXT_TIMING_MODE HwModes[APPLE_DISPEXT_MAX_MODES];
-    UINT32 HwModeCount;
-    UINT32 ActiveWidth;
-    UINT32 ActiveHeight;
-    UINT32 ActiveFps;
-    UINT32 CloneWidth;
-    UINT32 CloneHeight;
-    UINT32 CloneFpsNum;
-    UINT32 CloneFpsDen;
-} IDD_MODE_CACHE;
-
-static SRWLOCK g_ModeCacheLock = SRWLOCK_INIT;
-static IDD_MODE_CACHE g_ModeCache[IDD_PORT_COUNT];
-
-static HANDLE OpenPort(UINT32 Port)
-{
-    char Name[] = APPLE_DISPEXT_WIN32_DEVICE_NAME "\\0";
-
-    Name[sizeof(Name) - 2u] = (char)('0' + Port);
-    return CreateFileA(Name, GENERIC_READ | GENERIC_WRITE,
-                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-}
+static APPLE_DISPEXT_TIMING_MODE g_HwModes[APPLE_DISPEXT_MAX_MODES];
+static UINT32 g_HwModeCount = 0u;
+static UINT32 g_ActiveWidth = 1920u;
+static UINT32 g_ActiveHeight = 1080u;
+static UINT32 g_ActiveFps = 60u;
+static UINT32 g_CloneWidth = 2560u;
+static UINT32 g_CloneHeight = 1664u;
+static UINT32 g_CloneFpsNum = 60u;
+static UINT32 g_CloneFpsDen = 1u;
 
 typedef LONG (WINAPI *PFN_GetDisplayConfigBufferSizes)(UINT32, UINT32 *, UINT32 *);
 typedef LONG (WINAPI *PFN_QueryDisplayConfig)(
@@ -210,7 +191,7 @@ static BOOL FirstSegmentContainsA(const char *S, const char *Needle)
  * refresh rate so Win+P Duplicate/Clone matches any Apple Silicon MacBook/iMac
  * (M1-M6) rather than hardcoding a single panel geometry.
  */
-static VOID QueryInternalPanelMode(_Inout_ PIDD_PORT_CTX ACtx)
+static VOID QueryInternalPanelMode(_Inout_ PIDD_ADAPTER_CTX ACtx)
 {
     UINT32 BestW = 0u, BestH = 0u, BestNum = 60u, BestDen = 1u;
     BOOL Found = FALSE;
@@ -434,6 +415,11 @@ static VOID QueryInternalPanelMode(_Inout_ PIDD_PORT_CTX ACtx)
         ACtx->CloneFpsNum = 60u;
         ACtx->CloneFpsDen = 1u;
     }
+
+    g_CloneWidth  = ACtx->CloneWidth;
+    g_CloneHeight = ACtx->CloneHeight;
+    g_CloneFpsNum = ACtx->CloneFpsNum;
+    g_CloneFpsDen = ACtx->CloneFpsDen;
 }
 
 static VOID WriteEdidDtd(_Out_writes_(18) BYTE *Dtd, UINT32 W, UINT32 H, UINT32 Fps, UINT16 WidthMm, UINT16 HeightMm)
@@ -472,7 +458,7 @@ static VOID WriteEdidDtd(_Out_writes_(18) BYTE *Dtd, UINT32 W, UINT32 H, UINT32 
     Dtd[17] = 0x1Eu; /* Non-interlaced, digital separate sync, +H +V */
 }
 
-static VOID BuildDynamicEdid(_In_ const IDD_PORT_CTX *ACtx, _Out_writes_(128) BYTE *Edid)
+static VOID BuildDynamicEdid(_In_ const IDD_ADAPTER_CTX *ACtx, _Out_writes_(128) BYTE *Edid)
 {
     UINT32 PrefW = (ACtx->ActiveWidth >= 640u) ? ACtx->ActiveWidth : 1920u;
     UINT32 PrefH = (ACtx->ActiveHeight >= 480u) ? ACtx->ActiveHeight : 1080u;
@@ -511,8 +497,6 @@ static VOID BuildDynamicEdid(_In_ const IDD_PORT_CTX *ACtx, _Out_writes_(128) BY
     /* Unique product code reflecting live preferred timing so Windows tracks per-monitor settings */
     Edid[10] = (BYTE)((PrefW >> 4) & 0xFFu);
     Edid[11] = (BYTE)(((PrefH >> 4) & 0x7Fu) | 0x80u);
-    /* Serial number 1 = front port, 2 = rear port: settings stay with the port */
-    Edid[12] = (BYTE)(ACtx->Port + 1u);
     /* Physical size in cm */
     Edid[21] = (BYTE)((WidthMm + 5u) / 10u);
     Edid[22] = (BYTE)((HeightMm + 5u) / 10u);
@@ -530,10 +514,10 @@ static VOID BuildDynamicEdid(_In_ const IDD_PORT_CTX *ACtx, _Out_writes_(128) BY
     Edid[82] = 0x00; Edid[83] = 0x0A;
     memset(&Edid[84], 0x20, 6);
 
-    /* Descriptor 3 (offset 90): Monitor Name, one per port */
+    /* Descriptor 3 (offset 90): Monitor Name ("Apple DP Ext" / "Display 2") */
     Edid[90] = 0x00; Edid[91] = 0x00; Edid[92] = 0x00; Edid[93] = 0xFC; Edid[94] = 0x00;
     {
-        const char *Name = (ACtx->Port == 0u) ? "USB-C 1\n     " : "USB-C 2\n     ";
+        const char *Name = (MaxW >= 3840u) ? "DP Ext 4K\n   " : "Display 2\n   ";
         memcpy(&Edid[95], Name, 13);
     }
 
@@ -557,9 +541,10 @@ static VOID BuildDynamicEdid(_In_ const IDD_PORT_CTX *ACtx, _Out_writes_(128) BY
 
 
 
-static VOID QueryHardwareMode(_Inout_ PIDD_PORT_CTX Ctx)
+static VOID QueryHardwareMode(_Inout_ PIDD_ADAPTER_CTX Ctx)
 {
-    HANDLE h = OpenPort(Ctx->Port);
+    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     Ctx->ActiveWidth  = 1920u;
     Ctx->ActiveHeight = 1080u;
     Ctx->ActiveFps    = 60u;
@@ -578,26 +563,16 @@ static VOID QueryHardwareMode(_Inout_ PIDD_PORT_CTX Ctx)
                 UINT32 cnt = (st.TimingModeCount > APPLE_DISPEXT_MAX_MODES) ? APPLE_DISPEXT_MAX_MODES : st.TimingModeCount;
                 memcpy(Ctx->HwModes, st.Modes, sizeof(APPLE_DISPEXT_TIMING_MODE) * cnt);
                 Ctx->HwModeCount = cnt;
+                memcpy(g_HwModes, st.Modes, sizeof(APPLE_DISPEXT_TIMING_MODE) * cnt);
+                g_HwModeCount = cnt;
             }
         }
         CloseHandle(h);
     }
+    g_ActiveWidth  = Ctx->ActiveWidth;
+    g_ActiveHeight = Ctx->ActiveHeight;
+    g_ActiveFps    = Ctx->ActiveFps;
     QueryInternalPanelMode(Ctx);
-
-    AcquireSRWLockExclusive(&g_ModeCacheLock);
-    {
-        IDD_MODE_CACHE *Cache = &g_ModeCache[Ctx->Port];
-        memcpy(Cache->HwModes, Ctx->HwModes, sizeof(Cache->HwModes));
-        Cache->HwModeCount  = Ctx->HwModeCount;
-        Cache->ActiveWidth  = Ctx->ActiveWidth;
-        Cache->ActiveHeight = Ctx->ActiveHeight;
-        Cache->ActiveFps    = Ctx->ActiveFps;
-        Cache->CloneWidth   = Ctx->CloneWidth;
-        Cache->CloneHeight  = Ctx->CloneHeight;
-        Cache->CloneFpsNum  = Ctx->CloneFpsNum;
-        Cache->CloneFpsDen  = Ctx->CloneFpsDen;
-    }
-    ReleaseSRWLockExclusive(&g_ModeCacheLock);
 }
 
 static VOID HwModeToRational(UINT16 FpsInt, UINT16 FpsFrac, _Out_ UINT32 *Num, _Out_ UINT32 *Den)
@@ -649,6 +624,116 @@ static VOID FillSignalInfoRational(
 static VOID FillSignalInfo(_Out_ DISPLAYCONFIG_VIDEO_SIGNAL_INFO *Sig, UINT32 W, UINT32 H, UINT32 Fps, UINT32 VSyncDiv)
 {
     FillSignalInfoRational(Sig, W, H, Fps, 1u, VSyncDiv);
+}
+
+typedef struct _IDD_KMT_ADAPTERINFO {
+    UINT32 hAdapter;
+    LUID   AdapterLuid;
+    UINT32 NumOfSources;
+    INT32  bPrecisePresentRegionsPreferred;
+} IDD_KMT_ADAPTERINFO;
+
+typedef struct _IDD_KMT_ENUMADAPTERS2 {
+    UINT32               NumAdapters;
+    IDD_KMT_ADAPTERINFO *pAdapters;
+} IDD_KMT_ENUMADAPTERS2;
+
+typedef struct _IDD_KMT_QUERYADAPTERINFO {
+    UINT32 hAdapter;
+    UINT32 Type;
+    VOID  *pPrivateDriverData;
+    UINT32 PrivateDriverDataSize;
+} IDD_KMT_QUERYADAPTERINFO;
+
+typedef struct _IDD_KMT_CLOSEADAPTER {
+    UINT32 hAdapter;
+} IDD_KMT_CLOSEADAPTER;
+
+typedef LONG (WINAPI *PFN_D3DKMTEnumAdapters2)(IDD_KMT_ENUMADAPTERS2 *);
+typedef LONG (WINAPI *PFN_D3DKMTQueryAdapterInfo)(IDD_KMT_QUERYADAPTERINFO *);
+typedef LONG (WINAPI *PFN_D3DKMTCloseAdapter)(IDD_KMT_CLOSEADAPTER *);
+
+/*
+ * Discover a real hardware render GPU LUID via D3DKMTEnumAdapters2 +
+ * KMTQAITYPE_ADAPTERTYPE (15). Unlike DXGI EnumAdapters1, this explicitly
+ * excludes display-only / IndirectDisplayDevice adapters (e.g. our own
+ * IndirectKmd adapter) and software adapters (WARP).
+ */
+static BOOL FindHardwareAdapterLuid(_Out_ LUID *OutLuid)
+{
+    HMODULE hGdi;
+    PFN_D3DKMTEnumAdapters2 pEnum;
+    PFN_D3DKMTQueryAdapterInfo pQuery;
+    PFN_D3DKMTCloseAdapter pClose;
+    IDD_KMT_ENUMADAPTERS2 EnumInfo;
+    IDD_KMT_ADAPTERINFO *Infos = NULL;
+    UINT32 i;
+    BOOL Found = FALSE;
+
+    OutLuid->LowPart = 0;
+    OutLuid->HighPart = 0;
+
+    hGdi = LoadLibraryA("gdi32.dll");
+    if (hGdi == NULL) {
+        return FALSE;
+    }
+    pEnum  = (PFN_D3DKMTEnumAdapters2)(void *)GetProcAddress(hGdi, "D3DKMTEnumAdapters2");
+    pQuery = (PFN_D3DKMTQueryAdapterInfo)(void *)GetProcAddress(hGdi, "D3DKMTQueryAdapterInfo");
+    pClose = (PFN_D3DKMTCloseAdapter)(void *)GetProcAddress(hGdi, "D3DKMTCloseAdapter");
+    if (pEnum == NULL || pQuery == NULL || pClose == NULL) {
+        FreeLibrary(hGdi);
+        return FALSE;
+    }
+
+    memset(&EnumInfo, 0, sizeof(EnumInfo));
+    if (pEnum(&EnumInfo) < 0 || EnumInfo.NumAdapters == 0u || EnumInfo.NumAdapters > 64u) {
+        FreeLibrary(hGdi);
+        return FALSE;
+    }
+
+    Infos = (IDD_KMT_ADAPTERINFO *)HeapAlloc(
+        GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(IDD_KMT_ADAPTERINFO) * EnumInfo.NumAdapters);
+    if (Infos == NULL) {
+        FreeLibrary(hGdi);
+        return FALSE;
+    }
+
+    EnumInfo.pAdapters = Infos;
+    if (pEnum(&EnumInfo) >= 0) {
+        for (i = 0u; i < EnumInfo.NumAdapters; i++) {
+            UINT32 TypeVal = 0u;
+            IDD_KMT_QUERYADAPTERINFO Q;
+            LONG qst;
+
+            memset(&Q, 0, sizeof(Q));
+            Q.hAdapter = Infos[i].hAdapter;
+            Q.Type = 15u; /* KMTQAITYPE_ADAPTERTYPE */
+            Q.pPrivateDriverData = &TypeVal;
+            Q.PrivateDriverDataSize = sizeof(TypeVal);
+            qst = pQuery(&Q);
+
+            /* Require RenderSupported (bit 0) and exclude SoftwareDevice (bit 2)
+             * and IndirectDisplayDevice (bit 6). */
+            if (!Found && qst >= 0 &&
+                (TypeVal & 0x01u) != 0u &&
+                (TypeVal & 0x04u) == 0u &&
+                (TypeVal & 0x40u) == 0u) {
+                *OutLuid = Infos[i].AdapterLuid;
+                Found = TRUE;
+            }
+        }
+        for (i = 0u; i < EnumInfo.NumAdapters; i++) {
+            if (Infos[i].hAdapter != 0u) {
+                IDD_KMT_CLOSEADAPTER Ca;
+                Ca.hAdapter = Infos[i].hAdapter;
+                pClose(&Ca);
+            }
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, Infos);
+    FreeLibrary(hGdi);
+    return Found;
 }
 
 static BOOL FindWarpAdapterLuid(_Out_ LUID *OutLuid)
@@ -739,16 +824,25 @@ static HRESULT CreateD3dDeviceForLuid(LUID AdapterLuid, ID3D11Device **OutDev, I
     return hr;
 }
 
-static VOID SendBlankFrame(UINT32 Port)
+static VOID SendBlankFrame(_In_opt_ HANDLE ExistingHandle)
 {
-    HANDLE h = OpenPort(Port);
+    HANDLE h = ExistingHandle;
+    BOOL CloseMe = FALSE;
+    if (h == NULL || h == INVALID_HANDLE_VALUE) {
+        h = CreateFileA(
+            APPLE_DISPEXT_WIN32_DEVICE_NAME,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            NULL, OPEN_EXISTING, 0, NULL);
+        CloseMe = TRUE;
+    }
     if (h != INVALID_HANDLE_VALUE) {
         APPLE_DISPEXT_PRESENT_REQ Req;
         DWORD br = 0;
         memset(&Req, 0, sizeof(Req));
         Req.Flags = APPLE_DISPEXT_PRESENT_FLAG_BLANK;
         DeviceIoControl(h, IOCTL_APPLE_DISPEXT_PRESENT_FRAME, &Req, sizeof(Req), NULL, 0, &br, NULL);
-        CloseHandle(h);
+        if (CloseMe) CloseHandle(h);
     }
 }
 
@@ -811,15 +905,18 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
 {
     PIDD_MONITOR_CTX MCtx = (PIDD_MONITOR_CTX)Param;
     HANDLE WaitHandles[2] = { MCtx->StopEvent, MCtx->AvailableEvent };
-    IDDCX_SWAPCHAIN SwapChain = MCtx->SwapChain;
-    BOOL Lost = FALSE;
+    UINT32 ConsecMapFail = 0u;
 
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
-    MCtx->DispExtHandle = OpenPort(MCtx->PortCtx->Port);
+    MCtx->DispExtHandle = CreateFileA(
+        APPLE_DISPEXT_WIN32_DEVICE_NAME,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_EXISTING, 0, NULL);
     IddTraceHex("SwapThread: CreateFileA err=", (MCtx->DispExtHandle == INVALID_HANDLE_VALUE) ? GetLastError() : 0);
 
-    while (!Lost) {
+    for (;;) {
         DWORD w = WaitForMultipleObjects(2, WaitHandles, FALSE, 100);
         if (w == WAIT_OBJECT_0) {
             break;
@@ -837,7 +934,6 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
             }
             if (FAILED(hr)) {
                 IddTraceHex("SwapThread: Acquire FAILED=", (UINT32)hr);
-                Lost = TRUE;
                 break;
             }
             static UINT32 sLoggedFrames = 0;
@@ -893,15 +989,32 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                         ID3D11Texture2D_Release(SrcTex);
                         IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
 
-                        if (MappedOk) {
+                        if (!MappedOk) {
+                            ConsecMapFail++;
+                            if (MCtx->UsingHardwareGpu && ConsecMapFail == 3u) {
+                                LUID WarpLuid;
+                                if (FindWarpAdapterLuid(&WarpLuid)) {
+                                    IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
+                                    memset(&SetRender, 0, sizeof(SetRender));
+                                    SetRender.PreferredRenderAdapter = WarpLuid;
+                                    InterlockedExchange(&g_ForceWarpFallback, 1);
+                                    IddCxAdapterSetRenderAdapter(MCtx->AdapterCtx->Adapter, &SetRender);
+                                }
+                            }
+                        } else {
+                            ConsecMapFail = 0u;
                             if (MCtx->DispExtHandle == INVALID_HANDLE_VALUE) {
-                                MCtx->DispExtHandle = OpenPort(MCtx->PortCtx->Port);
+                                MCtx->DispExtHandle = CreateFileA(
+                                    APPLE_DISPEXT_WIN32_DEVICE_NAME,
+                                    GENERIC_READ | GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, OPEN_EXISTING, 0, NULL);
                             }
                             if (MCtx->DispExtHandle != INVALID_HANDLE_VALUE) {
                                 UINT32 DstW = (UINT32)InterlockedCompareExchange(
-                                    (volatile LONG *)&MCtx->PortCtx->ActiveWidth, 0, 0);
+                                    (volatile LONG *)&MCtx->AdapterCtx->ActiveWidth, 0, 0);
                                 UINT32 DstH = (UINT32)InterlockedCompareExchange(
-                                    (volatile LONG *)&MCtx->PortCtx->ActiveHeight, 0, 0);
+                                    (volatile LONG *)&MCtx->AdapterCtx->ActiveHeight, 0, 0);
                                 APPLE_DISPEXT_PRESENT_REQ Req;
                                 DWORD br = 0;
 
@@ -957,12 +1070,10 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
         CloseHandle(MCtx->DispExtHandle);
         MCtx->DispExtHandle = INVALID_HANDLE_VALUE;
     }
-    /* Deleting the swap chain makes the OS assign a new one if the monitor still needs it. */
-    WdfObjectDelete((WDFOBJECT)SwapChain);
     return 0;
 }
 
-static NTSTATUS CreateAndArriveMonitor(_Inout_ PIDD_PORT_CTX ACtx)
+static NTSTATUS CreateAndArriveMonitor(_Inout_ PIDD_ADAPTER_CTX ACtx)
 {
     WDF_OBJECT_ATTRIBUTES Attr;
     IDDCX_MONITOR_INFO MonInfo;
@@ -981,7 +1092,7 @@ static NTSTATUS CreateAndArriveMonitor(_Inout_ PIDD_PORT_CTX ACtx)
     memset(&MonInfo, 0, sizeof(MonInfo));
     MonInfo.Size = sizeof(MonInfo);
     MonInfo.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL;
-    MonInfo.ConnectorIndex = ACtx->Port;
+    MonInfo.ConnectorIndex = 0;
     MonInfo.MonitorDescription.Size = sizeof(MonInfo.MonitorDescription);
     BuildDynamicEdid(ACtx, ACtx->DynamicEdid);
     MonInfo.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
@@ -992,7 +1103,6 @@ static NTSTATUS CreateAndArriveMonitor(_Inout_ PIDD_PORT_CTX ACtx)
         0xA8181D00u, 0x5054u, 0x414Cu, { 0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 }
     };
     MonInfo.MonitorContainerId = kMonitorContainerId;
-    MonInfo.MonitorContainerId.Data4[7] = (BYTE)(ACtx->Port + 1u);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, IDD_MONITOR_CTX);
     memset(&MonCreate, 0, sizeof(MonCreate));
@@ -1008,24 +1118,27 @@ static NTSTATUS CreateAndArriveMonitor(_Inout_ PIDD_PORT_CTX ACtx)
     ACtx->Monitor = MonOut.MonitorObject;
     MCtx = IddGetMonitorCtx(MonOut.MonitorObject);
     memset(MCtx, 0, sizeof(*MCtx));
-    MCtx->PortCtx = ACtx;
+    MCtx->AdapterCtx = ACtx;
     MCtx->DispExtHandle = INVALID_HANDLE_VALUE;
 
     memset(&ArrOut, 0, sizeof(ArrOut));
     Status = IddCxMonitorArrival(MonOut.MonitorObject, &ArrOut);
     if (!NT_SUCCESS(Status)) {
         ACtx->Monitor = NULL;
-        WdfObjectDelete((WDFOBJECT)MonOut.MonitorObject);
     }
     return Status;
 }
 
-static BOOL IsExternalDisplayStreamingHandle(UINT32 Port, _Inout_ HANDLE *pHandle)
+static BOOL IsExternalDisplayStreamingHandle(_Inout_ HANDLE *pHandle)
 {
     APPLE_DISPEXT_STATUS st;
     DWORD br = 0;
     if (*pHandle == INVALID_HANDLE_VALUE) {
-        *pHandle = OpenPort(Port);
+        *pHandle = CreateFileA(
+            APPLE_DISPEXT_WIN32_DEVICE_NAME,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            NULL, OPEN_EXISTING, 0, NULL);
         if (*pHandle == INVALID_HANDLE_VALUE) {
             return FALSE;
         }
@@ -1039,10 +1152,10 @@ static BOOL IsExternalDisplayStreamingHandle(UINT32 Port, _Inout_ HANDLE *pHandl
     return (st.State == APPLE_DISPEXT_STATE_STREAMING && st.Hpd != 0u) ? TRUE : FALSE;
 }
 
-static BOOL IsExternalDisplayStreaming(UINT32 Port)
+static BOOL IsExternalDisplayStreaming(void)
 {
     HANDLE h = INVALID_HANDLE_VALUE;
-    BOOL Streaming = IsExternalDisplayStreamingHandle(Port, &h);
+    BOOL Streaming = IsExternalDisplayStreamingHandle(&h);
     if (h != INVALID_HANDLE_VALUE) {
         CloseHandle(h);
     }
@@ -1051,19 +1164,15 @@ static BOOL IsExternalDisplayStreaming(UINT32 Port)
 
 static DWORD WINAPI HotplugThreadProc(LPVOID Param)
 {
-    PIDD_PORT_CTX PCtx = (PIDD_PORT_CTX)Param;
+    PIDD_ADAPTER_CTX ACtx = (PIDD_ADAPTER_CTX)Param;
     HANDLE hDev = INVALID_HANDLE_VALUE;
-    DWORD Wait = 0;
-    while (WaitForSingleObject(PCtx->HotplugStopEvent, Wait) == WAIT_TIMEOUT) {
-        BOOL Online = IsExternalDisplayStreamingHandle(PCtx->Port, &hDev);
-        Wait = 50;
-        if (Online && PCtx->Monitor == NULL) {
-            if (!NT_SUCCESS(CreateAndArriveMonitor(PCtx))) {
-                Wait = 1000;
-            }
-        } else if (!Online && PCtx->Monitor != NULL) {
-            IDDCX_MONITOR OldMon = PCtx->Monitor;
-            PCtx->Monitor = NULL;
+    while (WaitForSingleObject(ACtx->HotplugStopEvent, 20) == WAIT_TIMEOUT) {
+        BOOL Online = IsExternalDisplayStreamingHandle(&hDev);
+        if (Online && ACtx->Monitor == NULL) {
+            (VOID)CreateAndArriveMonitor(ACtx);
+        } else if (!Online && ACtx->Monitor != NULL) {
+            IDDCX_MONITOR OldMon = ACtx->Monitor;
+            ACtx->Monitor = NULL;
             (VOID)IddCxMonitorDeparture(OldMon);
         }
     }
@@ -1073,23 +1182,18 @@ static DWORD WINAPI HotplugThreadProc(LPVOID Param)
     return 0;
 }
 
-static VOID StartHotplugThreads(_Inout_ PIDD_ADAPTER_CTX ACtx)
+static VOID StartHotplugThread(_Inout_ PIDD_ADAPTER_CTX ACtx)
 {
-    UINT32 i;
-
-    for (i = 0; i < IDD_PORT_COUNT; i++) {
-        PIDD_PORT_CTX PCtx = &ACtx->Ports[i];
-        if (PCtx->Adapter == NULL || PCtx->HotplugThread != NULL) {
-            continue;
-        }
-        if (PCtx->HotplugStopEvent == NULL) {
-            PCtx->HotplugStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-        } else {
-            ResetEvent(PCtx->HotplugStopEvent);
-        }
-        if (PCtx->HotplugStopEvent != NULL) {
-            PCtx->HotplugThread = CreateThread(NULL, 0, HotplugThreadProc, PCtx, 0, NULL);
-        }
+    if (ACtx == NULL || ACtx->HotplugThread != NULL) {
+        return;
+    }
+    if (ACtx->HotplugStopEvent == NULL) {
+        ACtx->HotplugStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    } else {
+        ResetEvent(ACtx->HotplugStopEvent);
+    }
+    if (ACtx->HotplugStopEvent != NULL) {
+        ACtx->HotplugThread = CreateThread(NULL, 0, HotplugThreadProc, ACtx, 0, NULL);
     }
 }
 
@@ -1098,33 +1202,37 @@ static NTSTATUS IddEvtAdapterInitFinished(
     _In_ const IDARG_IN_ADAPTER_INIT_FINISHED *pInArgs)
 {
     PIDD_ADAPTER_CTX ACtx;
-    UINT32 i;
 
     if (!NT_SUCCESS(pInArgs->AdapterInitStatus)) {
         return pInArgs->AdapterInitStatus;
     }
 
     ACtx = IddGetAdapterCtx(AdapterObject);
-    ACtx->Adapter = AdapterObject;
-    for (i = 0; i < IDD_PORT_COUNT; i++) {
-        ACtx->Ports[i].Port = i;
-        ACtx->Ports[i].Adapter = AdapterObject;
-        ACtx->Ports[i].ActiveWidth = 1920u;
-        ACtx->Ports[i].ActiveHeight = 1080u;
-        ACtx->Ports[i].ActiveFps = 60u;
-    }
 
     {
-        LUID WarpLuid;
-        if (FindWarpAdapterLuid(&WarpLuid)) {
+        LUID PrefLuid;
+        BOOL HavePref = FALSE;
+        if (InterlockedCompareExchange(&g_ForceWarpFallback, 0, 0) == 0 &&
+            FindHardwareAdapterLuid(&PrefLuid)) {
+            IddTraceHex("AdapterInitFinished: prefer HW LUID.Low=", PrefLuid.LowPart);
+            HavePref = TRUE;
+        } else if (FindWarpAdapterLuid(&PrefLuid)) {
+            IddTraceHex("AdapterInitFinished: prefer WARP LUID.Low=", PrefLuid.LowPart);
+            HavePref = TRUE;
+        }
+        if (HavePref) {
             IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
             memset(&SetRender, 0, sizeof(SetRender));
-            SetRender.PreferredRenderAdapter = WarpLuid;
+            SetRender.PreferredRenderAdapter = PrefLuid;
             IddCxAdapterSetRenderAdapter(AdapterObject, &SetRender);
         }
     }
 
-    StartHotplugThreads(ACtx);
+    if (IsExternalDisplayStreaming()) {
+        (VOID)CreateAndArriveMonitor(ACtx);
+    }
+
+    StartHotplugThread(ACtx);
     return STATUS_SUCCESS;
 }
 
@@ -1132,9 +1240,9 @@ static NTSTATUS IddEvtAdapterCommitModes(
     _In_ IDDCX_ADAPTER AdapterObject,
     _In_ const IDARG_IN_COMMITMODES *pInArgs)
 {
+    PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(AdapterObject);
     UINT32 i;
 
-    UNREFERENCED_PARAMETER(AdapterObject);
     for (i = 0; i < pInArgs->PathCount; i++) {
         const IDDCX_PATH *P = &pInArgs->pPaths[i];
         if ((P->Flags & IDDCX_PATH_FLAGS_ACTIVE) != 0) {
@@ -1144,8 +1252,11 @@ static NTSTATUS IddEvtAdapterCommitModes(
             UINT32 Den = P->TargetVideoSignalInfo.vSyncFreq.Denominator;
             UINT32 FpsInt = (Den != 0u) ? RoundDivU32(Num, Den) : 60u;
             if (W >= 640u && H >= 480u && FpsInt >= 24u) {
-                PIDD_PORT_CTX PCtx = IddGetMonitorCtx(P->MonitorObject)->PortCtx;
-                HANDLE h = OpenPort(PCtx->Port);
+                HANDLE h = CreateFileA(
+                    APPLE_DISPEXT_WIN32_DEVICE_NAME,
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    NULL, OPEN_EXISTING, 0, NULL);
                 if (h == INVALID_HANDLE_VALUE) {
                     return STATUS_DEVICE_NOT_CONNECTED;
                 }
@@ -1166,14 +1277,14 @@ static NTSTATUS IddEvtAdapterCommitModes(
                          * Keep the monitor active if dcpext is still streaming and let
                          * SwapChainThreadProc aspect-fit scale into the active scanout mode.
                          */
-                        if (Err == ERROR_NOT_SUPPORTED && IsExternalDisplayStreaming(PCtx->Port)) {
+                        if (Err == ERROR_NOT_SUPPORTED && IsExternalDisplayStreaming()) {
                             continue;
                         }
                         return STATUS_DEVICE_NOT_CONNECTED;
                     }
-                    InterlockedExchange((volatile LONG *)&PCtx->ActiveWidth, (LONG)W);
-                    InterlockedExchange((volatile LONG *)&PCtx->ActiveHeight, (LONG)H);
-                    InterlockedExchange((volatile LONG *)&PCtx->ActiveFps, (LONG)FpsInt);
+                    InterlockedExchange((volatile LONG *)&ACtx->ActiveWidth, (LONG)W);
+                    InterlockedExchange((volatile LONG *)&ACtx->ActiveHeight, (LONG)H);
+                    InterlockedExchange((volatile LONG *)&ACtx->ActiveFps, (LONG)FpsInt);
                 }
             }
         }
@@ -1187,33 +1298,23 @@ static NTSTATUS IddEvtParseMonitorDescription(
 {
     struct { UINT32 W; UINT32 H; UINT32 Num; UINT32 Den; } List[APPLE_DISPEXT_MAX_MODES + 4u];
     UINT32 Total = 0u, i, j;
-    const BYTE *Edid = (const BYTE *)pInArgs->MonitorDescription.pData;
-    UINT32 Port = 0u;
-    const IDD_MODE_CACHE *M;
-
-    if (Edid != NULL && pInArgs->MonitorDescription.DataSize >= 128u &&
-        Edid[12] >= 1u && Edid[12] <= IDD_PORT_COUNT) {
-        Port = Edid[12] - 1u;
-    }
-    AcquireSRWLockShared(&g_ModeCacheLock);
-    M = &g_ModeCache[Port];
 
     /* Index 0: active hardware mode (preferred) */
-    List[Total].W = (M->ActiveWidth >= 640u) ? M->ActiveWidth : 1920u;
-    List[Total].H = (M->ActiveHeight >= 480u) ? M->ActiveHeight : 1080u;
-    List[Total].Num = (M->ActiveFps >= 24u) ? M->ActiveFps : 60u;
+    List[Total].W = g_ActiveWidth;
+    List[Total].H = g_ActiveHeight;
+    List[Total].Num = g_ActiveFps;
     List[Total].Den = 1u;
     Total++;
 
     /* Add every deduplicated real hardware resolution & refresh rate from dcpext */
-    for (i = 0; i < M->HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < APPLE_DISPEXT_MAX_MODES + 1u; i++) {
-        UINT32 W = M->HwModes[i].Width;
-        UINT32 H = M->HwModes[i].Height;
+    for (i = 0; i < g_HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < APPLE_DISPEXT_MAX_MODES + 1u; i++) {
+        UINT32 W = g_HwModes[i].Width;
+        UINT32 H = g_HwModes[i].Height;
         UINT32 Num = 60u, Den = 1u;
         BOOL Dup = FALSE;
-        if (!M->HwModes[i].Valid || W < 640u || H < 480u) continue;
+        if (!g_HwModes[i].Valid || W < 640u || H < 480u) continue;
         if ((UINT64)(((W * 4u) + 63u) & ~63u) * (UINT64)H > (36u * 1024u * 1024u)) continue;
-        HwModeToRational(M->HwModes[i].FpsInt, M->HwModes[i].FpsFrac, &Num, &Den);
+        HwModeToRational(g_HwModes[i].FpsInt, g_HwModes[i].FpsFrac, &Num, &Den);
         for (j = 0; j < Total; j++) {
             if (List[j].W == W && List[j].H == H && List[j].Num == Num && List[j].Den == Den) {
                 Dup = TRUE;
@@ -1230,35 +1331,33 @@ static NTSTATUS IddEvtParseMonitorDescription(
     }
 
     /* Include dynamically discovered internal panel resolution & exact rational refresh for Duplicate/Clone */
-    if (M->CloneWidth >= 640u && M->CloneHeight >= 480u) {
-        UINT32 CloneHz = (M->CloneFpsDen != 0u)
-            ? RoundDivU32(M->CloneFpsNum, M->CloneFpsDen)
+    if (g_CloneWidth >= 640u && g_CloneHeight >= 480u) {
+        UINT32 CloneHz = (g_CloneFpsDen != 0u)
+            ? RoundDivU32(g_CloneFpsNum, g_CloneFpsDen)
             : 60u;
         BOOL DupInt = FALSE, DupRat = FALSE;
         if (CloneHz < 24u || CloneHz > 240u) CloneHz = 60u;
         for (j = 0; j < Total; j++) {
-            if (List[j].W == M->CloneWidth && List[j].H == M->CloneHeight) {
+            if (List[j].W == g_CloneWidth && List[j].H == g_CloneHeight) {
                 if (List[j].Num == CloneHz && List[j].Den == 1u) DupInt = TRUE;
-                if (List[j].Num == M->CloneFpsNum && List[j].Den == M->CloneFpsDen) DupRat = TRUE;
+                if (List[j].Num == g_CloneFpsNum && List[j].Den == g_CloneFpsDen) DupRat = TRUE;
             }
         }
         if (!DupInt && Total < ARRAYSIZE(List)) {
-            List[Total].W = M->CloneWidth;
-            List[Total].H = M->CloneHeight;
+            List[Total].W = g_CloneWidth;
+            List[Total].H = g_CloneHeight;
             List[Total].Num = CloneHz;
             List[Total].Den = 1u;
             Total++;
         }
-        if (!DupRat && M->CloneFpsDen > 1u && Total < ARRAYSIZE(List)) {
-            List[Total].W = M->CloneWidth;
-            List[Total].H = M->CloneHeight;
-            List[Total].Num = M->CloneFpsNum;
-            List[Total].Den = M->CloneFpsDen;
+        if (!DupRat && g_CloneFpsDen > 1u && Total < ARRAYSIZE(List)) {
+            List[Total].W = g_CloneWidth;
+            List[Total].H = g_CloneHeight;
+            List[Total].Num = g_CloneFpsNum;
+            List[Total].Den = g_CloneFpsDen;
             Total++;
         }
     }
-
-    ReleaseSRWLockShared(&g_ModeCacheLock);
 
     pOutArgs->MonitorModeBufferOutputCount = Total;
     if (pInArgs->MonitorModeBufferInputCount < Total) {
@@ -1291,7 +1390,7 @@ static NTSTATUS IddEvtMonitorGetDefaultModes(
     pInArgs->pDefaultMonitorModes[0].Size = sizeof(IDDCX_MONITOR_MODE);
     pInArgs->pDefaultMonitorModes[0].Origin = IDDCX_MONITOR_MODE_ORIGIN_DRIVER;
     FillSignalInfo(&pInArgs->pDefaultMonitorModes[0].MonitorVideoSignalInfo,
-                   MCtx->PortCtx->ActiveWidth, MCtx->PortCtx->ActiveHeight, MCtx->PortCtx->ActiveFps, 0u);
+                   MCtx->AdapterCtx->ActiveWidth, MCtx->AdapterCtx->ActiveHeight, MCtx->AdapterCtx->ActiveFps, 0u);
     pOutArgs->PreferredMonitorModeIdx = 0;
     return STATUS_SUCCESS;
 }
@@ -1302,7 +1401,7 @@ static NTSTATUS IddEvtMonitorQueryTargetModes(
     _Out_ IDARG_OUT_QUERYTARGETMODES *pOutArgs)
 {
     PIDD_MONITOR_CTX MCtx = IddGetMonitorCtx(MonitorObject);
-    PIDD_PORT_CTX ACtx = MCtx->PortCtx;
+    PIDD_ADAPTER_CTX ACtx = MCtx->AdapterCtx;
     struct { UINT32 W; UINT32 H; UINT32 Num; UINT32 Den; } List[APPLE_DISPEXT_MAX_MODES + 4u];
     UINT32 Total = 0u, i, j;
 
@@ -1313,7 +1412,7 @@ static NTSTATUS IddEvtMonitorQueryTargetModes(
     List[Total].Den = 1u;
     Total++;
 
-    /* Add every real hardware resolution & refresh rate reported by dcpext */
+    /* Add every real hardware resolution & refresh rate reported by dcpext0 */
     for (i = 0; i < ACtx->HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < APPLE_DISPEXT_MAX_MODES + 1u; i++) {
         UINT32 W = ACtx->HwModes[i].Width;
         UINT32 H = ACtx->HwModes[i].Height;
@@ -1385,10 +1484,7 @@ static VOID StopSwapChainLocked(_Inout_ PIDD_MONITOR_CTX MCtx)
         SetEvent(MCtx->StopEvent);
     }
     if (MCtx->ThreadHandle != NULL) {
-        /* The thread uses everything freed below; a present can block for up to 5 s. */
-        while (WaitForSingleObject(MCtx->ThreadHandle, 100) == WAIT_TIMEOUT) {
-            CancelSynchronousIo(MCtx->ThreadHandle);
-        }
+        WaitForSingleObject(MCtx->ThreadHandle, 3000);
         CloseHandle(MCtx->ThreadHandle);
         MCtx->ThreadHandle = NULL;
     }
@@ -1423,25 +1519,33 @@ static NTSTATUS IddEvtMonitorAssignSwapChain(
     PIDD_MONITOR_CTX MCtx = IddGetMonitorCtx(MonitorObject);
     IDXGIDevice *DxgiDev = NULL;
     IDARG_IN_SWAPCHAINSETDEVICE SetDev;
+    LUID WarpLuid;
+    BOOL IsWarp = FALSE;
     HRESULT hr;
 
     IddTraceHex("AssignSwapChain: RenderLuid.Low=", pInArgs->RenderAdapterLuid.LowPart);
     StopSwapChainLocked(MCtx);
 
+    memset(&WarpLuid, 0, sizeof(WarpLuid));
+    if (FindWarpAdapterLuid(&WarpLuid) &&
+        WarpLuid.LowPart == pInArgs->RenderAdapterLuid.LowPart &&
+        WarpLuid.HighPart == pInArgs->RenderAdapterLuid.HighPart) {
+        IsWarp = TRUE;
+    }
+    MCtx->RenderLuid = pInArgs->RenderAdapterLuid;
+    MCtx->UsingHardwareGpu = !IsWarp;
+
     hr = CreateD3dDeviceForLuid(pInArgs->RenderAdapterLuid, &MCtx->D3dDevice, &MCtx->D3dCtx);
     IddTraceHex("AssignSwapChain: CreateD3d=", (UINT32)hr);
     if (FAILED(hr)) {
-        LUID WarpLuid;
-        if (FindWarpAdapterLuid(&WarpLuid) &&
-            (WarpLuid.LowPart != pInArgs->RenderAdapterLuid.LowPart ||
-             WarpLuid.HighPart != pInArgs->RenderAdapterLuid.HighPart)) {
+        if (!IsWarp && (WarpLuid.LowPart != 0 || WarpLuid.HighPart != 0)) {
             IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
             memset(&SetRender, 0, sizeof(SetRender));
             SetRender.PreferredRenderAdapter = WarpLuid;
-            IddCxAdapterSetRenderAdapter(MCtx->PortCtx->Adapter, &SetRender);
+            InterlockedExchange(&g_ForceWarpFallback, 1);
+            IddCxAdapterSetRenderAdapter(MCtx->AdapterCtx->Adapter, &SetRender);
             return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
         }
-        WdfObjectDelete((WDFOBJECT)pInArgs->hSwapChain);
         return STATUS_SUCCESS;
     }
 
@@ -1449,7 +1553,14 @@ static NTSTATUS IddEvtMonitorAssignSwapChain(
     IddTraceHex("AssignSwapChain: QI DxgiDev=", (UINT32)hr);
     if (FAILED(hr)) {
         StopSwapChainLocked(MCtx);
-        WdfObjectDelete((WDFOBJECT)pInArgs->hSwapChain);
+        if (!IsWarp && (WarpLuid.LowPart != 0 || WarpLuid.HighPart != 0)) {
+            IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
+            memset(&SetRender, 0, sizeof(SetRender));
+            SetRender.PreferredRenderAdapter = WarpLuid;
+            InterlockedExchange(&g_ForceWarpFallback, 1);
+            IddCxAdapterSetRenderAdapter(MCtx->AdapterCtx->Adapter, &SetRender);
+            return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+        }
         return STATUS_SUCCESS;
     }
 
@@ -1460,10 +1571,27 @@ static NTSTATUS IddEvtMonitorAssignSwapChain(
     IDXGIDevice_Release(DxgiDev);
     if (FAILED(hr)) {
         StopSwapChainLocked(MCtx);
+        /* DXGI_ERROR_ACCESS_LOST (0x887A0026) is normal when DWM replaces a
+         * transient swapchain during initial mode/topology setup. Do not abandon
+         * the hardware GPU on transient ACCESS_LOST unless it persists. */
+        BOOL ShouldFallback = (hr != (HRESULT)0x887A0026u);
+        if (!ShouldFallback && !IsWarp) {
+            if (InterlockedIncrement(&g_ConsecAccessLost) >= 16) {
+                ShouldFallback = TRUE;
+            }
+        }
+        if (ShouldFallback && !IsWarp && (WarpLuid.LowPart != 0 || WarpLuid.HighPart != 0)) {
+            IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
+            memset(&SetRender, 0, sizeof(SetRender));
+            SetRender.PreferredRenderAdapter = WarpLuid;
+            InterlockedExchange(&g_ForceWarpFallback, 1);
+            IddCxAdapterSetRenderAdapter(MCtx->AdapterCtx->Adapter, &SetRender);
+            return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+        }
         /* Per Microsoft IddCx docs, return STATUS_SUCCESS on stale/disconnected swapchain */
-        WdfObjectDelete((WDFOBJECT)pInArgs->hSwapChain);
         return STATUS_SUCCESS;
     }
+    InterlockedExchange(&g_ConsecAccessLost, 0);
 
     MCtx->SwapChain = pInArgs->hSwapChain;
     MCtx->AvailableEvent = pInArgs->hNextSurfaceAvailable;
@@ -1477,35 +1605,28 @@ static NTSTATUS IddEvtMonitorUnassignSwapChain(_In_ IDDCX_MONITOR MonitorObject)
 {
     PIDD_MONITOR_CTX MCtx = IddGetMonitorCtx(MonitorObject);
     StopSwapChainLocked(MCtx);
-    SendBlankFrame(MCtx->PortCtx->Port);
+    SendBlankFrame(INVALID_HANDLE_VALUE);
     return STATUS_SUCCESS;
 }
 
-static VOID StopHotplugThreads(_Inout_ PIDD_ADAPTER_CTX ACtx)
+static VOID StopHotplugThread(_Inout_ PIDD_ADAPTER_CTX ACtx)
 {
-    UINT32 i;
-
-    for (i = 0; i < IDD_PORT_COUNT; i++) {
-        if (ACtx->Ports[i].HotplugStopEvent != NULL) {
-            SetEvent(ACtx->Ports[i].HotplugStopEvent);
-        }
+    if (ACtx->HotplugStopEvent != NULL) {
+        SetEvent(ACtx->HotplugStopEvent);
     }
-    for (i = 0; i < IDD_PORT_COUNT; i++) {
-        PIDD_PORT_CTX PCtx = &ACtx->Ports[i];
-        if (PCtx->HotplugThread != NULL) {
-            for (;;) {
-                CancelSynchronousIo(PCtx->HotplugThread);
-                if (WaitForSingleObject(PCtx->HotplugThread, 100) == WAIT_OBJECT_0) {
-                    break;
-                }
+    if (ACtx->HotplugThread != NULL) {
+        for (;;) {
+            CancelSynchronousIo(ACtx->HotplugThread);
+            if (WaitForSingleObject(ACtx->HotplugThread, 100) == WAIT_OBJECT_0) {
+                break;
             }
-            CloseHandle(PCtx->HotplugThread);
-            PCtx->HotplugThread = NULL;
         }
-        if (PCtx->HotplugStopEvent != NULL) {
-            CloseHandle(PCtx->HotplugStopEvent);
-            PCtx->HotplugStopEvent = NULL;
-        }
+        CloseHandle(ACtx->HotplugThread);
+        ACtx->HotplugThread = NULL;
+    }
+    if (ACtx->HotplugStopEvent != NULL) {
+        CloseHandle(ACtx->HotplugStopEvent);
+        ACtx->HotplugStopEvent = NULL;
     }
 }
 
@@ -1519,9 +1640,10 @@ static NTSTATUS IddEvtDeviceD0Exit(
         if (ACtx->Adapter != NULL) {
             PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(ACtx->Adapter);
             if (AdapterObjCtx != NULL) {
-                StopHotplugThreads(AdapterObjCtx);
+                StopHotplugThread(AdapterObjCtx);
             }
         }
+        StopHotplugThread(ACtx);
     }
     return STATUS_SUCCESS;
 }
@@ -1530,7 +1652,7 @@ static VOID IddEvtAdapterCleanup(_In_ WDFOBJECT Object)
 {
     PIDD_ADAPTER_CTX ACtx = IddGetAdapterCtx(Object);
     if (ACtx != NULL) {
-        StopHotplugThreads(ACtx);
+        StopHotplugThread(ACtx);
     }
 }
 
@@ -1551,14 +1673,14 @@ static NTSTATUS IddEvtDeviceD0Entry(
     if (ACtx->Adapter != NULL) {
         PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(ACtx->Adapter);
         if (AdapterObjCtx != NULL) {
-            StartHotplugThreads(AdapterObjCtx);
+            StartHotplugThread(AdapterObjCtx);
         }
         return STATUS_SUCCESS;
     }
 
     memset(&Caps, 0, sizeof(Caps));
     Caps.Size = sizeof(Caps);
-    Caps.MaxMonitorsSupported = IDD_PORT_COUNT;
+    Caps.MaxMonitorsSupported = 1;
     Caps.EndPointDiagnostics.Size = sizeof(Caps.EndPointDiagnostics);
     Caps.EndPointDiagnostics.GammaSupport = IDDCX_FEATURE_IMPLEMENTATION_NONE;
     Caps.EndPointDiagnostics.TransmissionType = IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
@@ -1580,7 +1702,9 @@ static NTSTATUS IddEvtDeviceD0Entry(
     Status = IddCxAdapterInitAsync(&InitIn, &InitOut);
     IddTraceHex("D0Entry: IddCxAdapterInitAsync=", (UINT32)Status);
     if (NT_SUCCESS(Status)) {
-        /* The adapter object's context is set up in EvtIddCxAdapterInitFinished. */
+        PIDD_ADAPTER_CTX AdapterObjCtx = IddGetAdapterCtx(InitOut.AdapterObject);
+        *AdapterObjCtx = *ACtx;
+        AdapterObjCtx->Adapter = InitOut.AdapterObject;
         ACtx->Adapter = InitOut.AdapterObject;
     }
     return Status;
@@ -1630,6 +1754,9 @@ static NTSTATUS IddEvtDeviceAdd(
     ACtx = IddGetAdapterCtx(Device);
     memset(ACtx, 0, sizeof(*ACtx));
     ACtx->WdfDevice = Device;
+    ACtx->ActiveWidth = 1920u;
+    ACtx->ActiveHeight = 1080u;
+    ACtx->ActiveFps = 60u;
 
     Status = IddCxDeviceInitialize(Device);
     IddTrace(NT_SUCCESS(Status) ? "EvtDeviceAdd: OK" : "EvtDeviceAdd: IddCxDeviceInitialize FAILED");

@@ -609,13 +609,6 @@ typedef struct _ANE_DEVICE_STATE {
     /* Latched hardware IRQ status bits ACKed by DIRQL ISR */
     volatile LONG LatchedIrqPending;
 
-    /* FALSE while the engine may be without power: the ISR must not read it. */
-    volatile BOOLEAN IrqLive;
-
-    /* D3: stopped and powered off, nothing may start it before D0. */
-    BOOLEAN Suspended;
-    BOOLEAN ResumeToReady;
-
     /* mcache spill DSID set at this firmware boot (needed by the peer's networks) */
     BOOLEAN McacheReady;
     uint32_t McacheSize;
@@ -656,6 +649,13 @@ typedef struct _ANE_DEVICE_STATE {
     KEVENT PeerWake;
     KEVENT PeerExit;
     PKTHREAD PeerThread;
+
+    /* 0 while the engine may be without power: the ISR must not read it. */
+    volatile LONG IrqLive;
+
+    /* D3: stopped and powered off, nothing may start it before D0. */
+    BOOLEAN Suspended;
+    BOOLEAN ResumeToReady;
 } ANE_DEVICE_STATE;
 
 #ifndef APPLE_ANE_MCDM
@@ -1635,7 +1635,7 @@ AnePowerUp(_Inout_ ANE_DEVICE_STATE *Dev)
         }
     }
 
-    Dev->IrqLive = TRUE;
+    InterlockedExchange(&Dev->IrqLive, 1);
     Dev->Stage = ANE_STAGE_POWERED;
     return STATUS_SUCCESS;
 }
@@ -1648,7 +1648,7 @@ AnePowerDown(_Inout_ ANE_DEVICE_STATE *Dev)
         return STATUS_SUCCESS;
 
     /* The firmware is stopped. Let an ISR that is already running leave the engine. */
-    Dev->IrqLive = FALSE;
+    InterlockedExchange(&Dev->IrqLive, 0);
     KeMemoryBarrier();
     AneSleepUs(100u);
 
@@ -3476,15 +3476,21 @@ AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
     }
 
     uint32_t mapBytes = AneProf(Dev)->AdtMapBytes;
+    uint64_t adtPa;
     PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    PVOID va = MmMapIoSpace(pa, mapBytes, MmCached);
+#if defined(_M_ARM64)
+    adtPa = AppleAdtAuraEl2PaFromMmfr0((uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0)));
+#else
+    adtPa = APPLE_ADT_AURA_EL2_PA_42BIT;
+#endif
+    pa.QuadPart = (LONGLONG)adtPa;
+    PVOID va = MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
     if (!va) {
         Dev->FailStep = 9u;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     int ok = AppleAdtParseBuffer((const uint8_t *)va, mapBytes,
-                                 APPLE_ADT_AURA_EL2_PA, &Dev->Adt);
+                                 adtPa, &Dev->Adt);
     MmUnmapIoSpace(va, mapBytes);
     if (ok && Dev->Adt.AneFound) {
         if (!Dev->ProfilePinned) {
@@ -3854,6 +3860,7 @@ AnePowerCycleLocked(_Inout_ ANE_DEVICE_STATE *Dev)
 {
     if (Dev->Suspended || !Dev->Pool.Cpu)
         return STATUS_DEVICE_NOT_READY;
+
     /*
      * The ISP's firmware rings this engine's doorbell while its endpoint is
      * set: a write to the powered-down block hangs the fabric. The peer has
@@ -4084,22 +4091,43 @@ AneHwInit(_In_ ANE_HW_HANDLE Handle, _In_ uint32_t TargetStage)
     return st;
 }
 
-/* D3: stop the firmware and power the engine off. Mappings and programs stay. */
+/*
+ * D3: stop the firmware and power the engine off. Mappings and programs stay.
+ * The ISP has to let go of its endpoint first, while the engine still answers:
+ * its firmware rings this engine's doorbell as long as the endpoint is set, and
+ * a write to the powered-down block hangs the fabric. It attaches again at the
+ * next stream start after D0.
+ */
 VOID
 AneHwSuspend(_In_ ANE_HW_HANDLE Handle)
 {
     ANE_DEVICE_STATE *dev = Handle;
+    PAPPLE_ANE_PEER_REVOKE revoke;
+    PVOID ctx;
+
     if (!dev)
         return;
     ExAcquireFastMutex(&dev->Lock);
-    if (!dev->Suspended) {
-        dev->ResumeToReady = (dev->Stage == ANE_STAGE_READY);
-        if (dev->Powered) {
-            (void)AneCleanStop(dev);
-            /* Not READY, so nothing is loaded or executed; a later start boots again. */
-            dev->Stage = ANE_STAGE_ERROR;
-        }
-        dev->Suspended = TRUE;
+    if (dev->Suspended) {
+        ExReleaseFastMutex(&dev->Lock);
+        return;
+    }
+    dev->Suspended = TRUE;      /* refuses a new attach from here on */
+    revoke = dev->PeerRevoke;
+    ctx = dev->PeerRevokeContext;
+    ExReleaseFastMutex(&dev->Lock);
+
+    /* PASSIVE_LEVEL, no lock held: the peer detaches from inside this call. */
+    if (revoke)
+        revoke(ctx);
+
+    ExAcquireFastMutex(&dev->Lock);
+    AnePeerDetachLocked(dev);
+    dev->ResumeToReady = (dev->Stage == ANE_STAGE_READY);
+    if (dev->Powered) {
+        (void)AneCleanStop(dev);
+        /* Not READY, so nothing is loaded or executed; a later start boots again. */
+        dev->Stage = ANE_STAGE_ERROR;
     }
     ExReleaseFastMutex(&dev->Lock);
 }
@@ -4313,6 +4341,7 @@ AnePeerIfAttach(_In_ PVOID EngineContext, _In_ const APPLE_ANE_PEER *Peer,
         return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&dev->Lock);
     NTSTATUS st = dev->PeerStopping ? STATUS_DEVICE_REMOVED :
+                  dev->Suspended ? STATUS_DEVICE_NOT_READY :
                   AnePeerAttachLocked(dev, Peer, &db, &dbv, Info);
     if (NT_SUCCESS(st)) {
         dev->PeerRevoke = Peer->Revoke;
@@ -4580,7 +4609,7 @@ BOOLEAN
 AneHwIsrAck(_In_opt_ ANE_HW_HANDLE Handle)
 {
     ANE_DEVICE_STATE *dev = Handle;
-    if (!dev || !dev->Engine || !dev->IrqLive)
+    if (!dev || !dev->Engine || InterlockedCompareExchange(&dev->IrqLive, 0, 0) == 0)
         return FALSE;
     const ANE_SOC_PROFILE *prof = AneProf(dev);
     uint32_t pending = AneRd32(dev->Engine, prof->IrqStatusOff);
