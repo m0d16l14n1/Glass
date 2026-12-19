@@ -475,18 +475,21 @@ AppleSmcButtonsPollRoutine(
     LARGE_INTEGER interval;
 
     for (;;) {
-        ULONG periodMs =
-            (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0)
-                ? APPLE_SMC_BUTTONS_POLL_DISPLAY_OFF_MS
-                : APPLE_SMC_BUTTONS_POLL_INTERVAL_MS;
+        BOOLEAN dispOff = (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0);
+        PLARGE_INTEGER timeout = NULL;
         NTSTATUS wait;
 
-        /* Negative == relative, in 100 ns units. */
-        interval.QuadPart = -((LONGLONG)periodMs * 10000LL);
+        if (!dispOff) {
+            /* Negative == relative, in 100 ns units. */
+            interval.QuadPart = -((LONGLONG)APPLE_SMC_BUTTONS_POLL_INTERVAL_MS * 10000LL);
+            timeout = &interval;
+        }
         wait = KeWaitForMultipleObjects(2, waitObjects, WaitAny, Executive,
-                                        KernelMode, FALSE, &interval, NULL);
+                                        KernelMode, FALSE, timeout, NULL);
         if (wait == STATUS_WAIT_0)
             break; /* stop event signalled */
+        if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0)
+            continue;
         AppleSmcButtonsPollOnce(context);
     }
 

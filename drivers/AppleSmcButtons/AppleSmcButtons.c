@@ -312,7 +312,7 @@ AppleSmcButtonsDisplayStateCallback(
 
     off = (*(const ULONG *)Value == 0u) ? 1 : 0;
     prev = InterlockedExchange(&context->DisplayOff, off);
-    if (off == 0 && prev != 0 && context->PollRunning)
+    if (off != prev && context->PollRunning)
         KeSetEvent(&context->PollWake, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
 }
