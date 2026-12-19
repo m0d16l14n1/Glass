@@ -729,6 +729,8 @@ int agxw_g17_boot_run(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops
 #define AGXW_G17_POWER_KEPT 0u
 #define AGXW_G17_POWER_LOST_HANDOFF 1u /* the handoff page is not this session's */
 #define AGXW_G17_POWER_LOST_ROOT 2u    /* nor is the kernel's TTBAT slot */
+#define AGXW_G17_POWER_LOST_DOMAIN 3u  /* GFX is not powered */
+#define AGXW_G17_POWER_LOST_CPU 4u     /* GFX is powered, a coprocessor was never started */
 uint32_t agxw_g17_boot_power_lost(struct agxw_g17_boot *boot);
 /* The complete startup again, only after agxw_g17_boot_power_lost() says so
  * (refused otherwise). Everything the old session owned is forgotten: no

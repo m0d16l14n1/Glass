@@ -28,7 +28,10 @@ fi
 mkdir -p "$out" "$out/wdk-clang-include"
 shim=$out/wdk-clang-include
 cp "$umdf_include/wdf.h" "$shim/wdf.h"
-sed 's/\&##/\&/g' "$umdf_include/WudfWdm.h" > "$shim/WudfWdm.h"
+wudfwdm_src="$umdf_include/WudfWdm.h"
+[[ -f "$wudfwdm_src" ]] || wudfwdm_src="$umdf_include/wudfwdm.h"
+sed 's/\&##/\&/g' "$wudfwdm_src" > "$shim/WudfWdm.h"
+cp "$shim/WudfWdm.h" "$shim/wudfwdm.h"
 python3 - "$iddcx_include/IddCx.h" "$shim/IddCx.h" <<'PY'
 import re, sys
 src = open(sys.argv[1], "r", errors="replace").read()

@@ -14,7 +14,6 @@ typedef struct _BT_DEVICE {
     CEN_DEVICE Bus;
     WDFTIMER Timer;     /* 2 ms heartbeat, coalesced by the system clock */
     WDFTIMER FastTimer; /* 1 ms high-resolution poll while there is traffic */
-    volatile LONG DisplayOff;
     WDFWORKITEM ServiceWork;
     CEN_BT_DIAGNOSTIC Diagnostic;
     WDFQUEUE Reads[2];
