@@ -82,7 +82,8 @@ static NTSTATUS WifiDisplayStateCallback(
     if (off != 0) {
         InterlockedExchange(&w->DataTimerFast, 0);
         if (w->DataTimer) WdfTimerStop(w->DataTimer, FALSE);
-        if (w->Timer) WdfTimerStop(w->Timer, FALSE);
+        if (w->Timer && w->Ready)
+            WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_DISPLAY_OFF_POLL_MS));
     } else if (prev != 0 && w->Ready) {
         if (w->Timer) WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_POLL_MS));
         if (w->DataTimer)
@@ -268,13 +269,12 @@ VOID WifiTimer(WDFTIMER Timer) {
     }
     WifiWakeQueue(w, FALSE); WifiWakeQueue(w, TRUE);
     /* After the first fault, poll once more 1 s later for the late snapshot.
-     * While DisplayOff, stay stopped so SoC deep sleep can meet aura's minimum
-     * alarm; WifiDisplayStateCallback restarts the timers on display-on. */
+     * While DisplayOff, keep the slow control/keepalive poll so Wi-Fi stays
+     * associated while DataTimer remains paused until display-on. */
     if ((!fault || capture) && !InterlockedCompareExchange(&w->Stopping, 0, 0)) {
-        if (capture)
-            WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(1000u));
-        else if (InterlockedCompareExchange(&w->DisplayOff, 0, 0) == 0)
-            WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_POLL_MS));
+        ULONG pollMs = capture ? 1000u
+            : (InterlockedCompareExchange(&w->DisplayOff, 0, 0) != 0 ? WIFI_DISPLAY_OFF_POLL_MS : WIFI_POLL_MS);
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(pollMs));
     }
 }
 /* High-resolution DISPATCH_LEVEL timer for low-latency RX/TX completion wakes
@@ -1172,11 +1172,10 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
         if (alive) {
             InterlockedExchange(&w->Stopping, 0);
             InterlockedExchange(&w->DataTimerFast, 0);
-            if (InterlockedCompareExchange(&w->DisplayOff, 0, 0) == 0) {
-                WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_POLL_MS));
-                if (w->DataTimer)
-                    WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
-            }
+            WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(
+                InterlockedCompareExchange(&w->DisplayOff, 0, 0) != 0 ? WIFI_DISPLAY_OFF_POLL_MS : WIFI_POLL_MS));
+            if (w->DataTimer && InterlockedCompareExchange(&w->DisplayOff, 0, 0) == 0)
+                WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
             return STATUS_SUCCESS;
         }
         CenRequestRecovery(&w->Bus, CEN_RECOVERY_RESUME, FALSE);
@@ -1230,11 +1229,10 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
         }
         InterlockedExchange(&w->Stopping, 0);
         InterlockedExchange(&w->DataTimerFast, 0);
-        if (InterlockedCompareExchange(&w->DisplayOff, 0, 0) == 0) {
-            WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_POLL_MS));
-            if (w->DataTimer)
-                WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
-        }
+        WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(
+            InterlockedCompareExchange(&w->DisplayOff, 0, 0) != 0 ? WIFI_DISPLAY_OFF_POLL_MS : WIFI_POLL_MS));
+        if (w->DataTimer && InterlockedCompareExchange(&w->DisplayOff, 0, 0) == 0)
+            WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
     }
     return status;
 }
@@ -1250,6 +1248,7 @@ NTSTATUS WifiExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     WifiStopMark(w, 0x13);
     if (Target == WdfPowerDeviceD3 &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionHibernate &&
+        WdfDeviceGetSystemPowerAction(Device) != PowerActionShutdownOff &&
         w->Ready && !w->Bus.Faulted) {
         /* Warm S0ix: timers are stopped so DRIPS is clean, while N1 stays live. */
         w->WarmSuspended = TRUE;

@@ -616,6 +616,10 @@ struct agxw_g17_boot {
      * then on no register, mailbox or TLB access reaches the hardware; each
      * one refused is counted. The last stop readback, per role. */
     uint8_t powered_off;
+    /* Set when the GPU was cleanly halted and powered off for S4/Fast Startup
+     * suspend (not a permanent fail-stop). agxw_g17_boot_power_lost() treats
+     * this as AGXW_G17_POWER_LOST_DOMAIN so D0 resume cold-restarts the GPU. */
+    uint8_t suspended_off;
     uint32_t refused_after_off;
     /* A SoC sleep (agxw_g17_boot_soc_hold): no register or mailbox access
      * until the release, each one refused counted; warm while the release

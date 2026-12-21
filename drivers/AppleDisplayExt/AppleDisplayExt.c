@@ -3894,8 +3894,10 @@ static NTSTATUS DispExtEvtDeviceD0Exit(
     /* D3Final is followed by ReleaseHardware, which stops the worker itself. */
     if (TargetState == WdfPowerDeviceD3 && Ctx->WorkerThread != NULL) {
         DispExtStopWorker(Ctx);
+        POWER_ACTION powerAction = WdfDeviceGetSystemPowerAction(Device);
         Ctx->ParkedForHibernate =
-            (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate);
+            (powerAction == PowerActionHibernate ||
+             powerAction == PowerActionShutdownOff);
         Ctx->ParkedForSleep = TRUE;
     }
     return STATUS_SUCCESS;

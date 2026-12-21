@@ -318,6 +318,34 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT8142 = {
     .HpmUsid             = { 0x0Cu, 0x0Au, 0xFFu, 0xFFu },
 };
 
+static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6050 = {
+    .ChipId              = 0x6050u,
+    .Name                = "T6050 (Apple M5 Pro)",
+    .SpmiStatusOff       = SPMI_GEN4_STATUS,
+    .SpmiCmdOff          = SPMI_GEN4_CMD,
+    .SpmiReplyOff        = SPMI_GEN4_REPLY,
+    .SpmiRxEmptyMask     = SPMI_STATUS_RX_EMPTY,
+    .SpmiTxEmptyMask     = SPMI_STATUS_TX_EMPTY,
+    .SpmiBusCount        = 2u,
+    .PipeMuxClkMask      = PIPE_MUX_CLK_MASK_T8142,
+    .PipeMuxClkShift     = PIPE_MUX_CLK_SHIFT_T8142,
+    .PipeMuxDataMask     = PIPE_MUX_DATA_MASK_T8142,
+    .PipeMuxReadbackMask = 0x73u,
+    .PipeMuxUsb3Expected = 0x10u,
+    .PipeMuxUsb4Expected = 0x21u,
+    .ClearBootHold       = TRUE,
+    .ParkPipeUnlocked    = FALSE,
+    .WakeAndRcalAllModes = TRUE,
+    .HasLioaAperture     = TRUE,
+    .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
+    .SupportsDpAltMode   = TRUE,
+    .DpXbarKind          = AppleTypeCDpXbarT8142,
+    .DpXbarOffset        = ATC_T8142_DPXBAR_OFFSET,
+    .DpXbarState         = { 2u,    4u,    6u,    0u    },
+    .HpmBus              = { 0u,    0u,    1u,    0u    },
+    .HpmUsid             = { 0x0Cu, 0x0Au, 0x0Cu, 0xFFu },
+};
+
 static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6031 = {
     .ChipId              = 0x6031u,
     .Name                = "T6031 (Apple M3 Max)",
@@ -443,8 +471,9 @@ AppleTypeCSelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
 {
     switch (ChipId) {
     case 0x8142u:
-    case 0x6050u:
         return &kTypecProfileT8142;
+    case 0x6050u:
+        return &kTypecProfileT6050;
     case 0x8122u:
         return &kTypecProfileT8122;
     case 0x8152u:
@@ -2733,9 +2762,13 @@ NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Targ
     WdfWaitLockAcquire(ctx->DpLock, NULL);
     WdfWaitLockRelease(ctx->DpLock);
     WdfWaitLockRelease(ctx->Lock);
-    ctx->HibernateExit =
-        (TargetState == WdfPowerDeviceD3 &&
-         WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) ? TRUE : FALSE;
+    {
+        POWER_ACTION powerAction = WdfDeviceGetSystemPowerAction(Device);
+        ctx->HibernateExit =
+            (TargetState == WdfPowerDeviceD3 &&
+             (powerAction == PowerActionHibernate ||
+              powerAction == PowerActionShutdownOff)) ? TRUE : FALSE;
+    }
     return STATUS_SUCCESS;
 }
 

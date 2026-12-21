@@ -1215,7 +1215,9 @@ ApplePmpEvtD0Exit(
          * permanently retiring PMP so D0Entry can resume warm or cold-reboot. */
         if (ctx->Started && ctx->Running && !ctx->Crashed) {
             if (ctx->Ready) {
-                if (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) {
+                POWER_ACTION powerAction = WdfDeviceGetSystemPowerAction(Device);
+                if (powerAction == PowerActionHibernate ||
+                    powerAction == PowerActionShutdownOff) {
                     apple_pmp_report_shutdown(&ctx->Report, &ctx->Proto);
                 } else {
                     apple_pmp_report_quiesce_floors(&ctx->Report);

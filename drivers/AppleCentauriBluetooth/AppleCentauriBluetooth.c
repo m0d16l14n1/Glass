@@ -450,11 +450,12 @@ VOID BtFastTimer(WDFTIMER Timer) {
 }
 VOID BtTimer(WDFTIMER Timer) {
     BT_DEVICE *b = BtGet(WdfTimerGetParentObject(Timer));
-    if (InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0)
-        return;
-    if (BtPump(b) && !InterlockedCompareExchange(&b->Stopping, 0, 0) &&
-        InterlockedCompareExchange(&b->DisplayOff, 0, 0) == 0)
-        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(2u));
+    if (BtPump(b) && !InterlockedCompareExchange(&b->Stopping, 0, 0)) {
+        ULONG pollMs = (InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0)
+                           ? BT_DISPLAY_OFF_POLL_MS
+                           : 2u;
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(pollMs));
+    }
 }
 
 /* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
@@ -481,7 +482,8 @@ static NTSTATUS BtDisplayStateCallback(
         return STATUS_SUCCESS;
     if (off != 0) {
         if (b->FastTimer) WdfTimerStop(b->FastTimer, FALSE);
-        if (b->Timer) WdfTimerStop(b->Timer, FALSE);
+        if (b->Ready && !b->Bus.Faulted)
+            WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(BT_DISPLAY_OFF_POLL_MS));
     } else if (prev != 0 && b->Ready && !b->Bus.Faulted) {
         WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(2));
     }
@@ -675,8 +677,8 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
         if (alive) {
             if (b->IoQueue) WdfIoQueueStart(b->IoQueue);
             InterlockedExchange(&b->Stopping, 0);
-            if (InterlockedCompareExchange(&b->DisplayOff, 0, 0) == 0)
-                WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(2u));
+            WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(
+                InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0 ? BT_DISPLAY_OFF_POLL_MS : 2u));
             return STATUS_SUCCESS;
         }
         CenRequestRecovery(&b->Bus, CEN_RECOVERY_RESUME, FALSE);
@@ -699,8 +701,8 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     if (!NT_SUCCESS(status)) return status;
     status = BtCreateChild(b); if (!NT_SUCCESS(status)) return status;
     InterlockedExchange(&b->Stopping, 0);
-    if (InterlockedCompareExchange(&b->DisplayOff, 0, 0) == 0)
-        WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(2u));
+    WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(
+        InterlockedCompareExchange(&b->DisplayOff, 0, 0) != 0 ? BT_DISPLAY_OFF_POLL_MS : 2u));
     return STATUS_SUCCESS;
 }
 NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
@@ -710,6 +712,7 @@ NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     if (b->IoQueue) WdfIoQueueStopSynchronously(b->IoQueue);
     if (Target == WdfPowerDeviceD3 &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionHibernate &&
+        WdfDeviceGetSystemPowerAction(Device) != PowerActionShutdownOff &&
         b->Ready && !b->Bus.Faulted) {
         /* Warm S0ix: timers/queue paused cleanly while N1 stays live. */
         b->WarmSuspended = TRUE;

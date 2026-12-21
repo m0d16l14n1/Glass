@@ -104,6 +104,9 @@ static BOOLEAN gDeepWfiSupported = FALSE;
 static BOOLEAN gAuraHasSocSleep = FALSE;
 static volatile LONG gAuraSleepPrepared = 0;
 static volatile LONG gDisplayOff = 0;
+static volatile LONG gSystemSuspended = 0;
+static PCALLBACK_OBJECT gPowerStateCbObj = NULL;
+static PVOID gPowerStateCbReg = NULL;
 static BOOLEAN gVerboseTrace = FALSE;
 static NTSTATUS gRegistrationStatus = STATUS_UNSUCCESSFUL;
 static PEP_KERNEL_INFORMATION gKernelInfo;
@@ -1046,7 +1049,8 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         BOOLEAN platformEnter = (p->PlatformState == 0u);
         if (plat1Ok && (p->ProcessorState == 0u || (gDeepWfiSupported && p->ProcessorState == 1u))) {
             InterlockedExchange(&cpu->IsIdle, 1);
-            if (InterlockedCompareExchange(&gAuraSleepPrepared, 0, 0) != 0 &&
+            if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) == 0 &&
+                InterlockedCompareExchange(&gAuraSleepPrepared, 0, 0) != 0 &&
                 (InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0 ||
                  InterlockedCompareExchange(&gDisplayOff, 0, 0) != 0)) {
                 ULONG64 t0 = ReadGenericTimerCount();
@@ -1334,7 +1338,8 @@ ThermalMonitorThread(PVOID Context)
     (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
 
     for (;;) {
-        if (AppleCpuFreqSleepShouldPausePoll(&gSleep) ||
+        if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0 ||
+            AppleCpuFreqSleepShouldPausePoll(&gSleep) ||
             InterlockedCompareExchange(&gDisplayOff, 0, 0) != 0 ||
             InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0) {
             /* Zero SMC/LPM wakeups while DisplayOff or LowPowerEpoch is active
@@ -1383,6 +1388,8 @@ ThermalMonitorThread(PVOID Context)
             ULONG i;
 
             for (i = 0; i < cfg->DieSmcKeyCount; i++) {
+                if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
+                    break;
                 if (SmcReadTempDeciC(smcFile, smcDev, cfg->DieSmcKeys[i], &val)) {
                     if (val > maxDie)
                         maxDie = val;
@@ -1390,11 +1397,17 @@ ThermalMonitorThread(PVOID Context)
                 }
             }
             for (i = 0; i < cfg->SkinSmcKeyCount; i++) {
+                if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
+                    break;
                 if (SmcReadTempDeciC(smcFile, smcDev, cfg->SkinSmcKeys[i], &val)) {
                     if (val > maxSkin)
                         maxSkin = val;
                     okCount++;
                 }
+            }
+
+            if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
+                continue;
             }
 
             if (okCount == 0u) {
@@ -1421,7 +1434,7 @@ ThermalMonitorThread(PVOID Context)
                 }
 
                 /* Closed-loop LPM package power limiter (matches Linux CLPC 5 W loop). */
-                {
+                if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) == 0) {
                     ULONG pkgMw = 0u;
                     BOOLEAN lpmOn = (InterlockedCompareExchange(&gLowPowerActive, 0, 0) != 0);
                     if (SmcReadPowerMw(smcFile, smcDev, "PPSM", &pkgMw) ||
@@ -1978,6 +1991,68 @@ RegisterEnergySaver(PDEVICE_OBJECT DevObj)
     LowPowerTrace(TRUE);
 }
 
+static VOID
+PowerStateCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
+{
+    KIRQL oldIrql;
+
+    UNREFERENCED_PARAMETER(CallbackContext);
+    if ((ULONG_PTR)Argument1 != PO_CB_SYSTEM_STATE_LOCK)
+        return;
+
+    if ((ULONG_PTR)Argument2 == 0) {
+        /* Entering Sx (S4 hibernate / Fast Startup): pause SMC thermal polling
+         * and disarm any prepared AuraSleep/Standby epoch before devices leave D0. */
+        InterlockedExchange(&gSystemSuspended, 1);
+        (VOID)UpdateStandbyEpoch(TRUE, FALSE, TRUE, FALSE);
+        return;
+    }
+
+    /* Resuming to S0: cold Aura EL2 has no prepared sleep epoch. Reset cached
+     * sleep state, restore cluster P-states, and resume thermal polling. */
+    KeAcquireSpinLock(&gSleepLock, &oldIrql);
+    gSleep.DisplayOff = false;
+    gSleep.LowPowerEpoch = false;
+    gSleep.StandbyActive = false;
+    gSleep.Prepared = false;
+    KeReleaseSpinLock(&gSleepLock, oldIrql);
+
+    InterlockedExchange64(&gPlatformIdleStart, 0);
+    InterlockedExchange(&gAuraSleepPrepared, 0);
+    InterlockedExchange(&gDisplayOff, 0);
+    InterlockedExchange(&gStandbyDisplayOff, 0);
+    InterlockedExchange(&gLowPowerEpoch, 0);
+
+    if (gAuraHasSocSleep)
+        (VOID)AuraSleepCtl(HV_AURASLP_RESUME);
+    else if (gStandbyWakeSupported)
+        (VOID)AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
+
+    for (ULONG i = 0; i < gProfile->DomainCount; i++)
+        (VOID)ReadDomainCurrentState(i);
+    RestoreAllDomainsOpp();
+    InterlockedExchange(&gSystemSuspended, 0);
+    (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID
+RegisterPowerStateCallback(VOID)
+{
+    UNICODE_STRING cbName;
+    OBJECT_ATTRIBUTES cbOa;
+
+    RtlInitUnicodeString(&cbName, L"\\Callback\\PowerState");
+    InitializeObjectAttributes(&cbOa, &cbName, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NT_SUCCESS(ExCreateCallback(&gPowerStateCbObj, &cbOa, FALSE, TRUE))) {
+        gPowerStateCbReg = ExRegisterCallback(gPowerStateCbObj,
+                                              PowerStateCallback, NULL);
+        if (gPowerStateCbReg == NULL) {
+            ObDereferenceObject(gPowerStateCbObj);
+            gPowerStateCbObj = NULL;
+        }
+    }
+}
+
 NTSTATUS
 DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
@@ -2039,7 +2114,10 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         gDomains[i].ThermalMaxState = (LONG)desc->MaxState;
         gDomains[i].LpmMaxState = desc->MaxState;
         gDomains[i].PowerCapState = (LONG)desc->MaxState;
-        gDomains[i].Members = desc->Members;
+        gDomains[i].Members =
+            (gResolvedProfile.LiveDomainMembers[i] > 0u)
+                ? gResolvedProfile.LiveDomainMembers[i]
+                : desc->Members;
         gDomains[i].Faulted = 0;
         gDomains[i].LastStatus = STATUS_SUCCESS;
 
@@ -2137,6 +2215,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     SetupLowPowerCeiling();
     RegisterEnergySaver(devObj);
     RegisterStandbyWake(devObj, auraCaps);
+    RegisterPowerStateCallback();
 
     /* Best-effort passive SMC thermal monitor thread. */
     if (gProfile->Thermal.DieSmcKeyCount > 0u ||

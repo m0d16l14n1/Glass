@@ -5013,10 +5013,14 @@ AppleMtpEvtD0Exit(
 
     InterlockedExchange(&context->Active, 0);
     AppleMtpSleepDrain(context);
-    InterlockedExchange(
-        &context->PowerLossPossible,
-        TargetState == WdfPowerDeviceD3 &&
-        WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate);
+    {
+        POWER_ACTION powerAction = WdfDeviceGetSystemPowerAction(Device);
+        InterlockedExchange(
+            &context->PowerLossPossible,
+            TargetState == WdfPowerDeviceD3 &&
+            (powerAction == PowerActionHibernate ||
+             powerAction == PowerActionShutdownOff));
+    }
     (void)WdfTimerStop(context->OperationTimer, TRUE);
     (void)WdfTimerStop(context->PrecisionDimensionsTimer, TRUE);
     if (context->TransportKind == AppleMtpTransportDockChannel) {

@@ -1436,10 +1436,15 @@ int agxw_g16x_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *
         config->lower_root.cpu_cookie == 0u)
         return AGXW_G17_BOOT_ERR_REGION;
 
-    b->ops = *ops;
-    b->config = *config;
-    b->ticks_per_us = (config->counter_hz >= 1000000u)
-                          ? (uint32_t)(config->counter_hz / 1000000u)
+    struct agxw_g17_boot_ops saved_ops = *ops;
+    struct agxw_g17_boot_config saved_config = *config;
+
+    memset(b, 0, sizeof(*b));
+    b->attempted = 1u;
+    b->ops = saved_ops;
+    b->config = saved_config;
+    b->ticks_per_us = (saved_config.counter_hz >= 1000000u)
+                          ? (uint32_t)(saved_config.counter_hz / 1000000u)
                           : 24u;
     if (b->ticks_per_us == 0u || b->ticks_per_us > AGXW_G17_COUNTER_MAX_TICKS_PER_US)
         b->ticks_per_us = 24u;

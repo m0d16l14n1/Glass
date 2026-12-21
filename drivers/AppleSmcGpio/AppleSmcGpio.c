@@ -1096,7 +1096,6 @@ AppleSmcGpioStartController(
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(RestoreContext);
-    UNREFERENCED_PARAMETER(PreviousPowerState);
 
     /*
      * Attempt the SMC session boot, but succeed either way: a transport
@@ -1105,6 +1104,12 @@ AppleSmcGpioStartController(
      * ConnectIoPins retries the bounded boot before serving a pin.
      */
     AppleSmcGpioLock();
+    context->ControllerStopped = FALSE;
+    if (PreviousPowerState != WdfPowerDeviceD0) {
+        /* Force a fresh RTKit hello/shmem handshake after D3/S4 cold resume
+         * even if a prior state transition left SessionUp set. */
+        AppleSmcHwStop(&context->Hw);
+    }
     status = AppleSmcGpioBootSession(context);
     /*
      * THE reason this record exists.  The status is discarded two lines
@@ -1151,6 +1156,7 @@ AppleSmcGpioStopController(
 
     /* Return fans to SMC auto and detach; the SMC keeps running (system PMU). */
     AppleSmcGpioLock();
+    context->ControllerStopped = TRUE;
     AppleSmcGpioFansReleaseAllLocked(context);
     AppleSmcGpioWakeDetach(); /* D6 */
     AppleSmcHwStop(&context->Hw);
@@ -2732,6 +2738,13 @@ AppleSmcGpioEvtWdmIoctlPreprocess(
          * refusal is the status-quo answer and must come from GpioClx. */
         AppleSmcGpioUnlock();
         return AppleSmcGpioForwardPreprocessed(Device, Irp);
+    }
+    if (context->ControllerStopped) {
+        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        Irp->IoStatus.Status = STATUS_DEVICE_NOT_READY;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_DEVICE_NOT_READY;
     }
     if (context->DiagPreprocessServed != MAXULONG)
         context->DiagPreprocessServed++;
