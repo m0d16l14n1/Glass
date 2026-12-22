@@ -3346,7 +3346,10 @@ typedef struct _AGXW_ADAPTER {
      * tail: moving the display worker fields would invalidate every pinned
      * crash-snapshot offset below them. */
     volatile LONG DisplayRetirementReapRequested;
-    LONG DisplayRetirementReapPad;
+    /* The last pass left a destroyed surface mapped (still on screen, or
+     * AppleDisplay refused): the end of a panel wake and a create that found
+     * no memory ask for another pass. */
+    volatile LONG DisplayRetirementReapOwed;
 
     /* --- v103 count-only UMA handoff performance census, at the TAIL --
      * Raw QPC totals and scalar page/reference counts only. Keep these after
@@ -6602,6 +6605,7 @@ VOID AgxwDisplayStopThread(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState
 VOID AgxwDisplayQuiesceSnapshotTelemetry(_Inout_ PAGXW_ADAPTER Adapter,
                                          _In_ BOOLEAN FreeState);
 VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayRetryOwedReap(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwBeginDisplayPowerWakeTransition(
     _Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwEndDisplayPowerWakeTransition(

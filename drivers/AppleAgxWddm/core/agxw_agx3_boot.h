@@ -1092,7 +1092,19 @@ enum agxw_g17_ddi_reason {
     /* SERVICE: a session held for a SoC sleep was opened after one (a hold no
      * sleep came to is only counted); status = the result, where = an
      * AGXW_G17_SOC_* value, detail = microseconds. */
-    AGXW_G17_REASON_SOC_RESTART = 55
+    AGXW_G17_REASON_SOC_RESTART = 55,
+    /* SERVICE: AppleDisplay refused to unmap a destroyed surface, which keeps
+     * its memory; status = the refusal, where = surfaces left, detail = the
+     * display's surface handle. */
+    AGXW_G17_REASON_SURFACE_KEPT = 56,
+    /* JOB_SUBMIT: the first job after a COLD_RESTART; where = the PMP
+     * handshake was done | (busy level sent << 1) | (fragment work << 2),
+     * detail = microseconds since the restart. */
+    AGXW_G17_REASON_COLD_FIRST_JOB = 57,
+    /* SERVICE: the PMP answered the GPU handshake after a COLD_RESTART;
+     * status = the call, where = its result, detail = microseconds since the
+     * restart. */
+    AGXW_G17_REASON_COLD_PMP = 58
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {

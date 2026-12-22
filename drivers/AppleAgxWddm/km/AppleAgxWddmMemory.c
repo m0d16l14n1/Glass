@@ -7922,6 +7922,7 @@ NTSTATUS AgxwCreateAllocation(HANDLE hAdapter,
                 adapter, pCreateAllocation, &diagnostic, status,
                 AGXW_ATOMIC_ALLOCATION_TRACE_RETRY);
         }
+        AgxwDisplayRetryOwedReap(adapter);
         AgxwReapPendingDestroyAllocations(adapter);
         status = atomic_request
                      ? AgxwCreateAtomicScanoutPair(
@@ -8207,8 +8208,8 @@ static BOOLEAN AgxwAllocationQuiescentLocked(const AGXW_ALLOCATION *allocation)
 
 /* Reclaim allocations whose destroy was deferred and whose last reference has
  * since dropped. Runs the retirement under DeviceLock, finishes each teardown
- * outside it, and stops at the first entry that cannot retire so a permanently
- * wedged record cannot spin this loop. */
+ * outside it, and ends when a whole pass finds none that can retire: a wedged
+ * record is passed over and can neither spin this loop nor hold the others. */
 VOID AgxwReapPendingDestroyAllocations(PAGXW_ADAPTER Adapter)
 {
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -8232,8 +8233,8 @@ VOID AgxwReapPendingDestroyAllocations(PAGXW_ADAPTER Adapter)
             if (NT_SUCCESS(AgxwRetireAllocationBackingLocked(
                     Adapter, candidate))) {
                 victim = candidate;
+                break;
             }
-            break;
         }
         if (victim != NULL) {
             (VOID)InterlockedDecrement(

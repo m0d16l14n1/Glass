@@ -568,6 +568,10 @@ typedef struct _AGXW_G17R_STATE {
     PIO_WORKITEM PmpWorkItem;
     volatile LONG PmpWorkPending;
     volatile LONG PmpAgxHandshook;
+    /* When the last cold restart ended (interrupt time), and what is still
+     * to be journalled after it (AGXW_G17R_COLD_*). */
+    ULONGLONG ColdRestartEnd;
+    volatile LONG ColdNotes;
     volatile LONG PmpDesiredBusy;
     volatile LONG PmpLastBusySent;
     volatile LONG64 PmpLastRetryTime;
@@ -1095,6 +1099,20 @@ static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG 
             AgxwG17rRequestFlush(St);
         }
     }
+}
+
+#define AGXW_G17R_COLD_FIRST_JOB 1
+#define AGXW_G17R_COLD_PMP 2
+
+/* Journal one thing once after each cold restart, with the time since it. */
+static VOID AgxwG17rColdNote(AGXW_G17R_STATE *St, LONG Note, USHORT Ddi, USHORT Reason,
+                             LONG Status, ULONG Where)
+{
+    if (InterlockedCompareExchange(&St->ColdNotes, 0, 0) == 0 ||
+        (InterlockedAnd(&St->ColdNotes, ~Note) & Note) == 0)
+        return;
+    AgxwG17rRecord(St, Ddi, Reason, Status, Where,
+                   (KeQueryInterruptTime() - St->ColdRestartEnd) / 10u);
 }
 
 _Use_decl_annotations_
@@ -2391,11 +2409,15 @@ static BOOLEAN AgxwG17rPmpSyncPassive(AGXW_G17R_STATE *St, BOOLEAN Teardown)
                                   &agxIn, sizeof(agxIn), &agxOut, sizeof(agxOut));
         if (!NT_SUCCESS(st))
         {
+            AgxwG17rColdNote(St, AGXW_G17R_COLD_PMP, AGXW_G17_DDI_SERVICE,
+                             AGXW_G17_REASON_COLD_PMP, st, 0u);
             AgxwG17rClosePmpHandle(St);
             return FALSE;
         }
         if (agxOut.Result == 0)
             (VOID)InterlockedExchange(&St->PmpAgxHandshook, 1);
+        AgxwG17rColdNote(St, AGXW_G17R_COLD_PMP, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_COLD_PMP,
+                         st, (ULONG)agxOut.Result);
     }
 
     {
@@ -7356,6 +7378,8 @@ static NTSTATUS AgxwG17rColdRestartLocked(AGXW_G17R_STATE *St)
     {
         /* Re-run PMP AGX handshake after S4 cold power loss once ApplePmp resumes. */
         (VOID)InterlockedExchange(&St->PmpAgxHandshook, 0);
+        St->ColdRestartEnd = KeQueryInterruptTime();
+        (VOID)InterlockedExchange(&St->ColdNotes, AGXW_G17R_COLD_FIRST_JOB | AGXW_G17R_COLD_PMP);
         return STATUS_SUCCESS;
     }
     /* Work that was still out when the power went can never report its end. */
@@ -7773,6 +7797,11 @@ completed:
             if (Vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_TA)
                 (VOID)InterlockedIncrement(&St->TaInlineMisses);
         }
+        AgxwG17rColdNote(St, AGXW_G17R_COLD_FIRST_JOB, AGXW_G17_DDI_JOB_SUBMIT,
+                         AGXW_G17_REASON_COLD_FIRST_JOB, STATUS_SUCCESS,
+                         (InterlockedCompareExchange(&St->PmpAgxHandshook, 0, 0) != 0 ? 1u : 0u) |
+                             (InterlockedCompareExchange(&St->PmpLastBusySent, 0, 0) != 0 ? 2u : 0u) |
+                             (compute ? 0u : 4u));
         if (Vm->Submits++ == 0u)
         {
             Vm->JournaledFence = Fence; /* A9: its first service pass is journaled */
