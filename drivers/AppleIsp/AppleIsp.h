@@ -398,6 +398,8 @@ typedef struct _NTASI_ISP_DEVICE {
     APPLE_ISP_DIRECT_STATE Direct;
 
     BOOLEAN IsT8152;
+    /* Set before a bring-up starts; one teardown clears it. */
+    BOOLEAN RuntimeUp;
     APPLE_ISP_T8152_STATE T8152;
 
     /* SHAREDMALLOC surfaces, kept so the buffer-return list can be read out of

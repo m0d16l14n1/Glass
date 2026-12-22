@@ -680,12 +680,10 @@ static NTSTATUS T8142ResetAndStage1(_Inout_ PNTASI_ISP_DEVICE Device)
         return st;
 
     /* 3. Raise remaining 7 T8142 ISP PMGR domains in parent-first order */
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_T8142SubDomains); ++i) {
-        st = AppleIspDirectPmgrSet("T8142", s->Pmgr, g_T8142SubDomains[i], NTASI_ISP_PMGR_PS_ACTIVE);
-        if (!NT_SUCCESS(st))
-            return st;
-    }
-    s->PmgrSubUp = TRUE;
+    st = AppleIspDirectSubDomainsUp(Device, "T8142", s->Pmgr, g_T8142SubDomains,
+                                    RTL_NUMBER_OF(g_T8142SubDomains));
+    if (!NT_SUCCESS(st))
+        return st;
     AppleIspAdvancePhase(Device, NtasiIspPhasePowerDomainsUp);
 
     /* Re-apply DAPF after power-up (t8142 apple,restore-on-power-up) */
@@ -1408,7 +1406,7 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
 
     if (Device->Telemetry.Phase >= (ULONG)NtasiIspPhaseCommandChannelLive &&
         Device->Telemetry.CommandTimeouts == 0u &&
-        Device->CommandBlock && s->Gpio) {
+        Device->CommandBlock && s->Gpio && s->PmgrSubUp) {
         /* Guard #1: unset ISP's ANE endpoint while firmware is still alive. */
         AppleIspAneUnset(Device);
 
@@ -1430,16 +1428,19 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
         (VOID)AppleIspDirectPollGpio("T8142", s->Gpio, 0u, NTASI_ISP_FW_MAGIC_ALIVE, 500u);
     }
 
-    if (s->Mbox) {
+    /*
+     * The mailbox, GPIO and coprocessor sit in the sub-domains.  Bring-up can
+     * stop before it raised them, and then there is no firmware to quiet.
+     */
+    if (s->PmgrSubUp) {
         AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE,  0u);
         AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE1, 0u);
         AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ENABLE2, 0u);
         AppleIspWr32(s->Mbox, T8142_MBOX_IRQ_ROUTE,   0u);
-    }
-    if (s->Gpio)
         AppleIspWr32(s->Gpio, 4u, NTASI_ISP_FW_MARKER_IRQ_TEARDOWN);
+    }
 
-    if (s->CoprocStarted && s->Coproc) {
+    if (s->CoprocStarted && s->PmgrSubUp) {
         for (ULONG i = 0; i < 200u; ++i) {
             if ((AppleIspRd32(s->Coproc, T8142_COPROC_STATUS) & T8142_COPROC_IN_WFI) != 0u)
                 break;
@@ -1452,8 +1453,8 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
                 break;
             AppleIspDelayMs(1);
         }
-        s->CoprocStarted = FALSE;
     }
+    s->CoprocStarted = FALSE;
 
     /*
      * Guard #1: detach ANE peer endpoint after ISP STOP/POWER_DOWN/quiesce and
@@ -1462,11 +1463,8 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
      */
     AppleIspAneDetach(Device);
 
-    if (s->PmgrSubUp && s->Pmgr) {
-        for (ULONG i = RTL_NUMBER_OF(g_T8142SubDomains); i > 0u; --i)
-            (VOID)AppleIspDirectPmgrSet("T8142", s->Pmgr, g_T8142SubDomains[i - 1u], NTASI_ISP_PMGR_PS_PWRGATE);
-        s->PmgrSubUp = FALSE;
-    }
+    AppleIspDirectSubDomainsDown(Device, "T8142", s->Pmgr, g_T8142SubDomains,
+                                 RTL_NUMBER_OF(g_T8142SubDomains));
 
     /* Release stream, shared, and boot surfaces while DART/isp_sys still valid */
     AppleIspDirectStreamRelease(Device);
@@ -1516,7 +1514,6 @@ const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142 = {
     .CapMetaStride           = NTASI_ISP_T8142_CAPMETA_STRIDE,
     .HasCapMeta              = TRUE,
     .DeferFramesUntilStart   = TRUE,
-    .RequirePmgrSubUpForMbox = FALSE,
     .PeerDoorbell            = T8142_PEER_DOORBELL_PA,
     .PeerDoorbellValue       = T8142_PEER_DOORBELL_VAL,
     .Detect                  = AppleIspT8142Detect,

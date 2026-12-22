@@ -915,6 +915,7 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
      * drains them inline while it polls, an unsolicited request that arrives
      * between two commands has nothing else to answer it.
      */
+    device->RuntimeUp = TRUE;
     status = AppleIspServiceStart(device);
     if (!NT_SUCCESS(status)) {
         AppleIspRecordFailure(device, status);
@@ -955,6 +956,15 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
 static VOID AppleIspTeardownRuntime(_Inout_ PNTASI_ISP_DEVICE Device)
 {
     PAGED_CODE();
+
+    /*
+     * D3 can follow D3, and stop or remove follows D3.  The first pass left the
+     * ISP gated, and a register access to a gated block takes the machine down
+     * with an SError, so there is nothing more to do and nothing safe to touch.
+     */
+    if (!Device->RuntimeUp)
+        return;
+    Device->RuntimeUp = FALSE;
 
     /*
      * Order: the pin's timer and thread, then the firmware, then the memory.
@@ -1027,6 +1037,7 @@ static VOID AppleIspDeviceSetPower(_In_ PKSDEVICE Device, _In_ PIRP Irp,
      * the driver likes it or not -- so a failed bring-up is recorded and the
      * pin refuses to run instead, exactly as a failed boot does.
      */
+    device->RuntimeUp = TRUE;
     status = AppleIspServiceStart(device);
     if (!NT_SUCCESS(status)) {
         AppleIspRecordFailure(device, status);

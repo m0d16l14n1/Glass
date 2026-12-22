@@ -120,6 +120,63 @@ NTSTATUS AppleIspDirectPmgrSet(_In_z_ const CHAR *Tag,
     return STATUS_DEVICE_POWER_FAILURE;
 }
 
+static VOID DirectSubDomainsGate(_In_z_ const CHAR *Tag,
+                                 _In_ PUCHAR Pmgr,
+                                 _In_reads_(Count) const ULONG *Domains,
+                                 _In_ ULONG Count)
+{
+    for (ULONG i = Count; i > 0u; --i)
+        (VOID)AppleIspDirectPmgrSet(Tag, Pmgr, Domains[i - 1u], NTASI_ISP_PMGR_PS_PWRGATE);
+}
+
+NTSTATUS AppleIspDirectSubDomainsUp(_Inout_ PNTASI_ISP_DEVICE Device,
+                                    _In_z_ const CHAR *Tag,
+                                    _In_ PUCHAR Pmgr,
+                                    _In_reads_(Count) const ULONG *Domains,
+                                    _In_ ULONG Count)
+{
+    for (ULONG i = 0; i < Count; ++i) {
+        NTSTATUS st = AppleIspDirectPmgrSet(Tag, Pmgr, Domains[i], NTASI_ISP_PMGR_PS_ACTIVE);
+        if (!NT_SUCCESS(st)) {
+            DirectSubDomainsGate(Tag, Pmgr, Domains, i + 1u);
+            return st;
+        }
+    }
+    Device->Direct.PmgrSubUp = TRUE;
+    return STATUS_SUCCESS;
+}
+
+VOID AppleIspDirectSubDomainsDown(_Inout_ PNTASI_ISP_DEVICE Device,
+                                  _In_z_ const CHAR *Tag,
+                                  _In_ PUCHAR Pmgr,
+                                  _In_reads_(Count) const ULONG *Domains,
+                                  _In_ ULONG Count)
+{
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
+    KIRQL irql;
+
+    if (!s->PmgrSubUp || Pmgr == NULL)
+        return;
+
+    /*
+     * Say the registers are gone before they are.  The service thread reads the
+     * mailbox under CommandLock (it keeps running through a cold restart) and
+     * the ISR reads it under the interrupt's lock; either one touching a gated
+     * mailbox is an SError.
+     */
+    (VOID)KeWaitForSingleObject(&Device->CommandLock, Executive, KernelMode, FALSE, NULL);
+    if (Device->InterruptConnected) {
+        irql = KeAcquireInterruptSpinLock(Device->Interrupt);
+        s->PmgrSubUp = FALSE;
+        KeReleaseInterruptSpinLock(Device->Interrupt, irql);
+    } else {
+        s->PmgrSubUp = FALSE;
+    }
+    (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
+
+    DirectSubDomainsGate(Tag, Pmgr, Domains, Count);
+}
+
 NTSTATUS AppleIspDirectPollGpio(_In_z_ const CHAR *Tag,
                                 _In_ PUCHAR Gpio,
                                 _In_ ULONG Idx,
@@ -917,7 +974,7 @@ VOID AppleIspDirectServiceChannels(_Inout_ PNTASI_ISP_DEVICE Device)
         return;
     }
 
-    if (s->Mbox && s->Mbox2 && (!b->RequirePmgrSubUpForMbox || s->PmgrSubUp)) {
+    if (s->Mbox && s->Mbox2 && s->PmgrSubUp) {
         ULONG pending = AppleIspRd32(s->Mbox, b->MboxIrqIntOff);
         if (pending != 0u)
             AppleIspWr32(s->Mbox2, b->Mbox2AckOff, pending);
@@ -1317,6 +1374,9 @@ NTSTATUS AppleIspDirectColdRestart(_Inout_ PNTASI_ISP_DEVICE Device)
 
     if (b == NULL)
         return STATUS_INVALID_DEVICE_REQUEST;
+    /* Out of D0: SetPower brings the firmware back, not a capture client. */
+    if (!Device->RuntimeUp)
+        return STATUS_DEVICE_NOT_READY;
 
     savedPin = Device->CapturePin;
     b->Teardown(Device);

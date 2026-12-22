@@ -211,7 +211,6 @@ typedef struct _NTASI_ISP_DIRECT_BACKEND {
 
     BOOLEAN HasCapMeta;
     BOOLEAN DeferFramesUntilStart;
-    BOOLEAN RequirePmgrSubUpForMbox;
 
     /* Optional ANE peer endpoint (MLVNR) doorbell; 0 if unsupported. */
     ULONGLONG PeerDoorbell;
@@ -394,6 +393,27 @@ VOID AppleIspDirectStreamRelease(_Inout_ struct _NTASI_ISP_DEVICE *Device);
 _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSTATUS AppleIspDirectStreamSubmit(_Inout_ struct _NTASI_ISP_DEVICE *Device,
                                     _In_ BOOLEAN PreStart);
+
+/*
+ * Raise the ISP sub-domains in order.  On failure the ones already raised are
+ * gated again and PmgrSubUp stays FALSE.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspDirectSubDomainsUp(_Inout_ struct _NTASI_ISP_DEVICE *Device,
+                                    _In_z_ const CHAR *Tag,
+                                    _In_ PUCHAR Pmgr,
+                                    _In_reads_(Count) const ULONG *Domains,
+                                    _In_ ULONG Count);
+/*
+ * Gate the sub-domains in reverse order, after shutting out the interrupt and
+ * the service thread.  Does nothing when they are not up.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDirectSubDomainsDown(_Inout_ struct _NTASI_ISP_DEVICE *Device,
+                                  _In_z_ const CHAR *Tag,
+                                  _In_ PUCHAR Pmgr,
+                                  _In_reads_(Count) const ULONG *Domains,
+                                  _In_ ULONG Count);
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
 VOID AppleIspDirectStreamHalt(_Inout_ struct _NTASI_ISP_DEVICE *Device);
