@@ -324,6 +324,12 @@ static int scanout_invalidate(struct asi_direct_stream_context *c)
         s->range_refused++;
         return -1; /* R4: the pipe may be scanning it */
     }
+    if (c->range_dark != 0) {
+        /* The DART has no power: only its tables in RAM can change. */
+        s->dark_slots |= UINT32_C(1) << slot;
+        s->dark_unmaps++;
+        return 0;
+    }
     t0 = s->ops.now_us(s->opaque);
     if (!s->board->require_range_inv) {
         /* Older DART (< v2.2, e.g. T6031, or T8020 on T8103): issue whole-SID
@@ -365,6 +371,42 @@ static int scanout_invalidate(struct asi_direct_stream_context *c)
         }
     }
     return status;
+}
+
+/* The invalidates the scanout stream owes from unmaps done while the display
+ * domains were off. The DART has power again, its streams are still disabled
+ * and the firmware has not started, so nothing can have used an old entry. A
+ * slot stays owed until its command completed: the caller fails the resume and
+ * the next one turns the domains off and on again before it retries, so a
+ * timeout here is no dart_stop. */
+static int scanout_flush_dark(struct asi_direct_session *s)
+{
+    const uint32_t sid = s->streams[ASI_DIRECT_STREAM_SCANOUT].sid;
+
+    for (uint32_t slot = 0; s->dark_slots != 0 && slot < 32u; slot++) {
+        const uint32_t bit = UINT32_C(1) << slot;
+        const uint64_t first = s->board->arena_base +
+                               ((uint64_t)slot << ASI_DIRECT_SLOT_SHIFT);
+        const uint64_t last =
+            first + (UINT64_C(1) << ASI_DIRECT_SLOT_SHIFT) - 1u;
+        int status;
+
+        if ((s->dark_slots & bit) == 0)
+            continue;
+        if (s->board->require_range_inv) {
+            status = s->ops.invalidate_range(s->opaque, sid, first, last);
+            s->range_invalidates++;
+        } else {
+            status = call_invalidate(s, ASI_DIRECT_STREAM_SCANOUT, sid);
+            s->whole_sid0++;
+        }
+        if (status != 0)
+            return status;
+        s->dark_flushes++;
+        /* Without the range form one command covered every slot. */
+        s->dark_slots &= s->board->require_range_inv ? ~bit : 0u;
+    }
+    return 0;
 }
 
 static int dart_invalidate(void *opaque)
@@ -1643,6 +1685,7 @@ int asi_direct_session_restart_cold(
             }
         }
     }
+    s->dark_slots = 0; /* every window was just invalidated */
 
     status = reclaim_firmware_state(s);
     if (status != ASI_DIRECT_SESSION_OK) {
@@ -3088,6 +3131,15 @@ int asi_direct_session_s2r_resume(struct asi_direct_session *s)
         return ASI_DIRECT_SESSION_ERR_POWER;
     }
     s->s2r_state = ASI_DIRECT_S2R_IDLE_OR_STOPPED;
+
+    /* The surfaces freed while the domains were off, before the firmware
+     * runs and before D572(1) enables the scanout stream. */
+    status = scanout_flush_dark(s);
+    if (status != 0) {
+        s->s2r_last_status = status;
+        s->s2r_state = ASI_DIRECT_S2R_FAULTED;
+        return ASI_DIRECT_SESSION_ERR_DART;
+    }
 
     /* Step 12: Warm RTKit boot (CPU_CONTROL=RUN, HELLO, warm EPMAP, IOP/AP ON)
      * under a 3.0 s wall-clock deadline matching Steps 13-14. */

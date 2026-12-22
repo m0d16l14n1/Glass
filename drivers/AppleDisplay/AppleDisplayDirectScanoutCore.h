@@ -46,6 +46,9 @@ int asi_direct_external_reconfigure(struct asi_direct_external *b,
     uint64_t token, uint32_t width, uint32_t height, uint32_t stride);
 int asi_direct_external_retired(struct asi_direct_external *b, uint64_t token,
     uint32_t *retired);
+/* Unmap a retired surface. Works while the display domains are off too: the
+ * page tables change in RAM and the TLB invalidate runs at the next power-up,
+ * so a surface never waits for the panel to come back on. */
 int asi_direct_external_unmap(struct asi_direct_external *b, uint64_t token);
 int asi_direct_external_event(struct asi_direct_external *b,
     struct apple_display_present_completion *event);

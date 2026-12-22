@@ -160,8 +160,20 @@ C23. The external surface that was on screen stays current while the panel
     and the panel off, release_dark retires it without a swap, but only when
     its live_slots bit is clear (the restart cleared it): a blank on a
     firmware that still runs does not prove that the pipe is done with it.
-    While the domains are off nothing is released, since the DART could not
-    be flushed.
+    While the domains are off the current surface stays: the restart or a
+    swap has to come first.
+C24. Windows frees surfaces that are no longer on screen while the display
+    domains are off, as it does after the start of a new session with the
+    panel off. An unmap that waits for the panel keeps their memory, the new
+    desktop then finds none for its own surfaces, and with no desktop nothing
+    turns the panel on. The page tables are in RAM and can change; the TLB
+    command can't be sent to a DART without power, so the arena slot is
+    marked owed (dark_slots). The next power-up flushes it after the DARTs
+    answer and before the firmware runs. If that fails, the resume fails, the
+    slot stays owed and the next resume turns the domains off and on again
+    before it retries. Until the flush nothing can be mapped, so no slot is
+    used again with an old entry behind it. The cold restart flushes every
+    window and clears the marks.
 
 Fault injections (the code changed one fault at a time, then the
 j813-session suite rerun):
@@ -193,6 +205,11 @@ j813-session suite rerun):
 | dark release: no live_slots check | caught (C23) |
 | dark release: with the panel on, or with the domains off | caught, both |
 | dark release: surface not marked retired | caught |
+| dark unmap: the TLB command is sent anyway | caught (C24) |
+| dark unmap: no flush at the next power-up | caught (C24) |
+| dark unmap: a slot is cleared although its flush failed | caught (C24) |
+| dark unmap: refused, as before | caught (C24) |
+| dark unmap: the cold restart leaves the marks | caught (C24) |
 | republish skips its barriers | not observable on a single-threaded host. Checked by review |
 | rebase or republish accept a foreign root entry | cannot happen here: restart_cold has already refused MIXED (C1-C3). Kept as defense in depth |
 

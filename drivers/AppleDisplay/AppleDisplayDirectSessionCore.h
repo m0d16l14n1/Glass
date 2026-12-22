@@ -263,6 +263,9 @@ struct asi_direct_stream_context {
      * (set by map_scanout around each handoff call; never a whole stream). */
     uint64_t range_first, range_last;
     uint8_t range_pending;
+    /* The display domains are off: the invalidate is owed, not sent. Set by
+     * asi_direct_external_unmap around its handoff call only. */
+    uint8_t range_dark;
 };
 
 /* Item 78: the post-start timeline (the coordinator's ask after boot 109):
@@ -461,6 +464,12 @@ struct asi_direct_session {
     uint32_t afk_rx_type[ASI_DIRECT_RING_RECORDS];
     /* Range build (R1-R10, D1-D5). */
     uint32_t live_slots;        /* arena L1 slots a swap has named */
+    /* Arena L1 slots whose page tables changed while the display domains were
+     * off. Their invalidates run at the next power-up, before the firmware
+     * or the pipe can use the DART. */
+    uint32_t dark_slots;
+    uint32_t dark_unmaps;
+    uint32_t dark_flushes;
     uint32_t range_invalidates;
     uint32_t range_refused;
     uint32_t range_last_start;  /* TLB_START/END as written */

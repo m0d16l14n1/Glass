@@ -5239,6 +5239,129 @@ static void run_release_dark(void)
     printf("surface released while the panel is dark: passed\n");
 }
 
+static unsigned dark_up_range_calls, dark_up_words;
+static int dark_flush_fail;
+
+static int op_dark_up(void *o)
+{
+    (void)o;
+    s2r_ups++;
+    dark_up_range_calls = sim.range_calls;
+    dark_up_words = sim.word_count;
+    return 0;
+}
+
+static int op_dark_flush_fails(void *o, uint32_t sid, uint64_t first,
+                               uint64_t last)
+{
+    (void)o; (void)sid; (void)first; (void)last;
+    dark_flush_fail++;
+    return ASI_DIRECT_INVALIDATE_TIMEOUT;
+}
+
+/* A surface Windows frees while the display domains are off goes back at once.
+ * The TLB command waits for the power, and runs before the firmware does. */
+static void run_unmap_dark(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static struct asi_direct_external b;
+    struct apple_display_present_completion e;
+    int (*range)(void *, uint32_t, uint64_t, uint64_t);
+    uint64_t *roots[ASI_DIRECT_STREAM_COUNT];
+    uint64_t t[2] = {0, 0}, extra = 0, dva = 0;
+    uint32_t id = 0, retired = 9, slot, calls, words;
+
+    start_for_5d(&sc);
+    serve(100000);
+    memset(&gate, 0, sizeof(gate));
+    memset(ext_expected, 0, sizeof(ext_expected));
+    gate.arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+                                        FB_W, FB_H, FB_STRIDE) == 0);
+    asi_direct_external_init(&b);
+    CHECK(asi_direct_external_acquire(&b, &session, &owner) == 0);
+    for (unsigned k = 0; k < 2u; k++) {
+        ext_expected[k].bytes = page_alloc((size_t)EXT_PAGES * PAGE);
+        ext_expected[k].seed = 0xd6000000u + k;
+        for (uint32_t n = 0; n < EXT_PAGES; n++) {
+            uint64_t pa = UINT64_C(0x10c00000000) + (uint64_t)k * 0x10000000u +
+                (uint64_t)(EXT_PAGES - n) * PAGE * 2u;
+            uint32_t *w32 = (uint32_t *)(void *)(ext_expected[k].bytes +
+                                                (size_t)n * PAGE);
+            ext_expected[k].pages[n] = pa;
+            map_page(pa, (uint8_t *)(void *)w32);
+            for (uint32_t w = 0; w < PAGE / 4u; w++)
+                w32[w] = ext_word(ext_expected[k].seed, n, w);
+        }
+        CHECK(asi_direct_external_map(&b, ext_expected[k].pages, EXT_PAGES,
+                  FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &t[k],
+                  &dva) == 0);
+        ext_expected[k].dva = dva;
+    }
+    for (unsigned k = 0; k < 2u; k++) {
+        CHECK(external_submit(&b, t[k], owner.saved_nits, &id) == 0 && id != 0);
+        serve(20000);
+        CHECK(asi_direct_external_event(&b, &e) && b.current == t[k]);
+    }
+    CHECK(asi_direct_external_retired(&b, t[0], &retired) == 0 && retired);
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 0) == 0);
+    sim_s2r_suspend();
+
+    /* Off: no register, no word; the surface on screen stays. */
+    calls = sim.range_calls;
+    words = sim.word_count;
+    slot = (uint32_t)((ext_expected[0].dva - session.board->arena_base) >> 25);
+    CHECK(asi_direct_external_unmap(&b, t[1]) != 0 && b.current == t[1]);
+    CHECK(asi_direct_external_unmap(&b, t[0]) == 0);
+    CHECK(session.dark_slots == UINT32_C(1) << slot &&
+          session.dark_unmaps != 0 && session.dark_flushes == 0);
+    CHECK(sim.range_calls == calls && sim.word_count == words);
+    CHECK(asi_direct_external_retired(&b, t[0], &retired) != 0); /* gone */
+    /* The slot can't be used again before the flush. */
+    CHECK(asi_direct_external_map(&b, ext_expected[0].pages, EXT_PAGES,
+              FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &extra,
+              &dva) != 0);
+    for (uint32_t n = 0; n < EXT_PAGES; n++)
+        unmap_page(ext_expected[0].pages[n]);
+
+    /* A flush that fails stops the resume before the firmware, and is owed. */
+    session.ops.s2r_power_up = op_dark_up;
+    range = session.ops.invalidate_range;
+    session.ops.invalidate_range = op_dark_flush_fails;
+    CHECK(asi_direct_session_s2r_resume(&session) ==
+          ASI_DIRECT_SESSION_ERR_DART);
+    CHECK(dark_flush_fail == 1 && sim.word_count == dark_up_words &&
+          session.s2r_state == ASI_DIRECT_S2R_FAULTED &&
+          session.dark_slots == UINT32_C(1) << slot && !session.dart_stopped);
+    session.ops.invalidate_range = range;
+
+    /* The next resume runs it. The simulated firmware has no warm start, so
+     * the resume itself ends there. */
+    (void)asi_direct_session_s2r_resume(&session);
+    CHECK(sim.range_calls == dark_up_range_calls + 1u &&
+          session.dark_slots == 0 && session.dark_flushes == 1u);
+
+    /* A cold restart flushes every window itself. */
+    session.dark_slots = UINT32_C(1) << slot;
+    sim_cold_boot(1);
+    sim_roots(roots);
+    CHECK(asi_direct_session_restart_cold(&session, roots) ==
+          ASI_DIRECT_SESSION_OK);
+    CHECK(session.dark_slots == 0 && session.dark_flushes == 1u);
+    CHECK(sim.violations == 0 && !session.dart_stopped);
+
+    for (unsigned k = 0; k < 2u; k++) {
+        for (uint32_t n = 0; k != 0 && n < EXT_PAGES; n++)
+            unmap_page(ext_expected[k].pages[n]);
+        free(ext_expected[k].bytes);
+    }
+    memset(ext_expected, 0, sizeof(ext_expected));
+    printf("surface freed while the display domains are off: passed\n");
+}
+
 struct t8020_mmio_mock {
     uint32_t stream_select;
     uint32_t stream_command;
@@ -5916,6 +6039,7 @@ int main(int argc, char **argv)
     run_cold_restart_fails();
     run_cold_restart_external();
     run_release_dark();
+    run_unmap_dark();
     run_cold_restart_leftovers();
     run_j313_t8020_contract();
     run_scaled_external_scanout();
