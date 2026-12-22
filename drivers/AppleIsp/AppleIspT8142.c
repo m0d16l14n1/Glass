@@ -1499,7 +1499,6 @@ static VOID AppleIspT8142Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
 const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142 = {
     .Name                    = "T8142",
     .ChipId                  = 0x8142u,
-    .AdtMapBytes             = APPLE_ADT_MAP_BYTES_DEFAULT,
     .DefaultPlatformId       = NTASI_ISP_T8142_PLATFORM_ID,
     .FwIovaMask              = NTASI_ISP_T8142_FW_IOVA_MASK,
     .CoprocStatusOff         = T8142_COPROC_STATUS,

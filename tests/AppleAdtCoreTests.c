@@ -163,5 +163,8 @@ int main(void)
     assert(detect("arm-io", "name-extra", list, sizeof(list), 0, 0, 0) == 0);
     assert(detect("other", "compatible", list, sizeof(list), 0, 0, 0) == 0);
     puts("ADT chip detection: 10/10 cases passed");
+
+    /* The whole tree has to fit in the window a driver maps, or the walk fails at its end. J815: 0x7c290. */
+    assert(AppleAdtMapBytesForChip(0x8142u) >= 0x7c290u);
     verify_magsafe_hpm5_discovery();
 }

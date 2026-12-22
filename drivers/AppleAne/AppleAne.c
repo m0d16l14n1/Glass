@@ -303,7 +303,6 @@ typedef struct _ANE_SOC_PROFILE {
     uint32_t ChipFamily;
     uint32_t AneType;
     uint32_t HwxSubtype;
-    uint32_t AdtMapBytes;
 
     uint64_t EnginePhys;
     uint32_t EngineMapSize;
@@ -353,7 +352,7 @@ typedef struct _ANE_SOC_PROFILE {
 } ANE_SOC_PROFILE;
 
 static const ANE_SOC_PROFILE g_ProfileT8142 = {
-    0x8142u, 17u, 0x210u, 9u, APPLE_ADT_MAP_BYTES_DEFAULT,
+    0x8142u, 17u, 0x210u, 9u,
     ANE_ENGINE_BASE_PHYS, ANE_ENGINE_MAP_SIZE, ANE_PMGR_BASE_PHYS, ANE_PMGR_MAP_SIZE,
     TRUE, ANE_PWGATE_BASE_PHYS, ANE_PWGATE_PAGE_OFF,
     3u, { 0x1800000u, 0x1820000u, 0x1840000u, 0u },
@@ -376,7 +375,7 @@ static const ANE_SOC_PROFILE g_ProfileT8142 = {
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6030 = {
-    0x6030u, 15u, 0xc0u, 6u, APPLE_ADT_MAP_BYTES_LARGE,
+    0x6030u, 15u, 0xc0u, 6u,
     ANE_T6030_ENGINE_BASE_PHYS, ANE_ENGINE_MAP_SIZE, ANE_T6030_PMGR_BASE_PHYS, ANE_T6030_PMGR_MAP_SIZE,
     FALSE, 0ULL, 0u,
     3u, { 0x1800000u, 0x1810000u, 0x1820000u, 0u },
@@ -399,7 +398,7 @@ static const ANE_SOC_PROFILE g_ProfileT6030 = {
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6031 = {
-    0x6031u, 15u, 0xe0u, 6u, APPLE_ADT_MAP_BYTES_LARGE,
+    0x6031u, 15u, 0xe0u, 6u,
     ANE_T6031_ENGINE_BASE_PHYS, ANE_ENGINE_MAP_SIZE, ANE_T6031_PMGR_BASE_PHYS, ANE_T6031_PMGR_MAP_SIZE,
     FALSE, 0ULL, 0u,
     3u, { 0x1800000u, 0x1810000u, 0x1820000u, 0u },
@@ -422,7 +421,7 @@ static const ANE_SOC_PROFILE g_ProfileT6031 = {
 };
 
 static const ANE_SOC_PROFILE g_ProfileT8152 = {
-    0x8152u, 18u, 0x310u, 10u, APPLE_ADT_MAP_BYTES_DEFAULT,
+    0x8152u, 18u, 0x310u, 10u,
     ANE_T8152_ENGINE_BASE_PHYS, ANE_T8152_ENGINE_MAP_SIZE, ANE_T8152_PMGR0_BASE_PHYS, 0x4000u,
     FALSE, 0ULL, 0u,
     4u, { 0x1800000u, 0x1820000u, 0x1840000u, 0x1860000u },
@@ -3475,7 +3474,7 @@ AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
         }
     }
 
-    uint32_t mapBytes = AneProf(Dev)->AdtMapBytes;
+    uint32_t mapBytes = AppleAdtMapBytesForChip(AneProf(Dev)->SocId);
     uint64_t adtPa;
     PHYSICAL_ADDRESS pa;
 #if defined(_M_ARM64)

@@ -193,7 +193,6 @@ typedef VOID (*NTASI_ISP_SETFILE_FIXUP_FN)(
 typedef struct _NTASI_ISP_DIRECT_BACKEND {
     const CHAR *Name;
     ULONG ChipId;
-    ULONG AdtMapBytes;
     ULONG DefaultPlatformId;
 
     ULONGLONG FwIovaMask;

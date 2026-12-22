@@ -1323,7 +1323,6 @@ static VOID AppleIspT6031Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
 const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6030 = {
     .Name                    = "T6030",
     .ChipId                  = 0x6030u,
-    .AdtMapBytes             = APPLE_ADT_MAP_BYTES_LARGE,
     .DefaultPlatformId       = NTASI_ISP_T6031_PLATFORM_ID,
     .FwIovaMask              = ~0ULL,
     .CoprocStatusOff         = T6031_COPROC_STATUS,
@@ -1355,7 +1354,6 @@ const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6030 = {
 const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031 = {
     .Name                    = "T6031",
     .ChipId                  = 0x6031u,
-    .AdtMapBytes             = APPLE_ADT_MAP_BYTES_LARGE,
     .DefaultPlatformId       = NTASI_ISP_T6031_PLATFORM_ID,
     .FwIovaMask              = ~0ULL,
     .CoprocStatusOff         = T6031_COPROC_STATUS,
