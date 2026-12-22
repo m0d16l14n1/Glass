@@ -794,6 +794,39 @@ AppleMtpAnyBootstrapPendingLocked(
     return FALSE;
 }
 
+static BOOLEAN
+AppleMtpAnyDeadlineArmedLocked(
+    const APPLE_MTP_DEVICE_CONTEXT *Context
+    )
+{
+    ULONG index;
+
+    if (Context->ActuatorInitPending ||
+        AppleMtpAnyBootstrapPendingLocked(Context))
+        return TRUE;
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        if (Context->Endpoints[index].PendingHandle != NULL)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * The watchdog rests while the display is off and nothing is outstanding.  A
+ * request that is sent then, such as the bring-up after hibernation, still
+ * needs its deadline enforced.
+ */
+static void
+AppleMtpWatchdogArmLocked(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    if (InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0)
+        (void)WdfTimerStart(
+            Context->OperationTimer,
+            WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+}
+
 static NTSTATUS
 AppleMtpSendBootstrapCommand(
     PAPPLE_MTP_ENDPOINT Endpoint,
@@ -972,6 +1005,7 @@ AppleMtpSendBootstrapCommand(
                 AppleMtpBootstrapReportId(Command);
             Endpoint->BootstrapDeadline100ns =
                 AppleMtpOperationDeadline(context);
+            AppleMtpWatchdogArmLocked(context);
             sent = 1;
         }
     }
@@ -2534,17 +2568,16 @@ AppleMtpEvtInterruptDpc(
         return;
 
     /*
-     * The ISR masked this level source before deferring.  Clear any latched
-     * empty-FIFO flag and re-enable RX only after the FIFO snapshot has been
-     * drained; bytes that arrived meanwhile leave RX_COUNT non-zero and
-     * assert a fresh interrupt immediately.
+     * The ISR masked and acknowledged this source before it deferred.  Only
+     * unmask here: a flag that latched since then can belong to bytes that
+     * arrived after the drain, and clearing it would leave them in the FIFO
+     * until the next event.  A flag of bytes the drain did take costs one
+     * empty interrupt.
      */
     if (AppleDockChannelIrqBits(
             APPLE_MTP_HID_DOCKCHANNEL_INDEX, &txBit, &rxBit) ==
             AppleDockChannelSuccess &&
         InterlockedCompareExchange(&context->Active, 1, 1) != 0) {
-        AppleMtpWriteRegister(
-            &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, rxBit);
         mask = AppleMtpReadRegister(
             &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET);
         AppleMtpWriteRegister(
@@ -2718,6 +2751,8 @@ AppleMtpQueueVhfOperation(
         Endpoint->PendingHandle = NULL;
         Endpoint->PendingPacket = NULL;
         Endpoint->PendingDeadline100ns = 0U;
+    } else {
+        AppleMtpWatchdogArmLocked(context);
     }
 
 ExitLocked:
@@ -2871,6 +2906,9 @@ AppleMtpEvtOperationTimeout(
             endpoint->PendingDeadline100ns = 0U;
         }
     }
+    if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0 &&
+        !AppleMtpAnyDeadlineArmedLocked(context))
+        (void)WdfTimerStop(context->OperationTimer, FALSE);
     KeReleaseSpinLock(&context->TransportLock, oldIrql);
 
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
@@ -3579,6 +3617,7 @@ AppleMtpStepActuatorInit(
         Context->ActuatorInitDeadline100ns =
             AppleMtpQueryInterruptTimePrecise100ns() +
             APPLE_MTP_HID_ACTUATOR_INIT_TIMEOUT_100NS;
+        AppleMtpWatchdogArmLocked(Context);
     }
     KeReleaseSpinLock(&Context->TransportLock, oldIrql);
 }
@@ -4369,9 +4408,15 @@ AppleMtpDisplayStateCallback(
         return STATUS_SUCCESS;
 
     /* Pause the 100 ms periodic watchdog while display is off while keeping
-     * HID keyboard/trackpad interrupts active so input wakes cleanly. */
+     * HID keyboard/trackpad interrupts active so input wakes cleanly.  With a
+     * request outstanding it pauses itself after the last answer. */
     if (off != 0) {
-        (void)WdfTimerStop(context->OperationTimer, FALSE);
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+        if (!AppleMtpAnyDeadlineArmedLocked(context))
+            (void)WdfTimerStop(context->OperationTimer, FALSE);
+        KeReleaseSpinLock(&context->TransportLock, oldIrql);
     } else if (prev != 0 &&
                InterlockedCompareExchange(&context->Active, 1, 1) != 0) {
         WdfTimerStart(
@@ -4946,13 +4991,14 @@ AppleMtpEvtD0EntryPostInterruptsEnabled(
     /*
      * Interrupts are now connected across all processors.  Synchronously
      * consume either m1n1's cold-boot INIT batch or any preboot residual
-     * reports while RX stays masked, clear latched flags after the drain,
-     * and only then unmask RX and start endpoint work.
+     * reports while RX stays masked, then unmask RX and start endpoint work.
+     * Latched flags are cleared before the drain: one that latches later can
+     * belong to bytes the drain did not see.
      */
     InterlockedExchange(&context->Active, 1);
-    AppleMtpDrainRx(context);
     AppleMtpWriteRegister(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, txBit | rxBit);
+    AppleMtpDrainRx(context);
     AppleMtpWriteRegister(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, mask);
     if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) == 0) {
