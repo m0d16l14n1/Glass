@@ -1465,6 +1465,46 @@ static int start_firmware(struct asi_direct_session *s)
  * and runs the start again from RTKit WAKE. See DIRECT-SESSION-FAILURE-MODEL.md,
  * "Cold restart after hibernation", for C1-C18. */
 
+#define PS_TARGET(w) ((w) & 0xfu)
+#define PS_ACTUAL(w) (((w) >> 4) & 0xfu)
+#define PS_FULL 0xfu
+#define PS_PARENT_OFF (UINT32_C(1) << 11) /* parent off, or still moving */
+#define PS_AUTO_ENABLE (UINT32_C(1) << 28)
+
+static int ps_domain_on(uint32_t w)
+{
+    if ((w & PS_PARENT_OFF) != 0u)
+        return 0;
+    return PS_ACTUAL(w) == PS_FULL ||
+           ((w & PS_AUTO_ENABLE) != 0u && PS_TARGET(w) == PS_FULL);
+}
+
+/* What s2r_power_down leaves: told to go off, not managing itself, and off.
+ * A domain below one that went off as well may also read PARENT_OFF. */
+static int ps_domain_lowered(uint32_t w)
+{
+    return (w & PS_AUTO_ENABLE) == 0u && PS_TARGET(w) == 0u &&
+           PS_ACTUAL(w) == 0u;
+}
+
+int asi_direct_session_resume_power(const struct asi_direct_session *session,
+                                    uint32_t ps_sys, uint32_t ps_fe,
+                                    uint32_t ps_cpu)
+{
+    if (session == NULL)
+        return ASI_DIRECT_RESUME_POWER_REFUSE;
+    /* s2r_state came back with the image, so it says what we did before the
+     * D3, not what the domains are now: the words decide first. */
+    if (ps_domain_on(ps_sys) && ps_domain_on(ps_fe) && ps_domain_on(ps_cpu))
+        return ASI_DIRECT_RESUME_POWER_ON;
+    if ((session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+         session->s2r_state == ASI_DIRECT_S2R_FAULTED) &&
+        ps_domain_lowered(ps_sys) && ps_domain_lowered(ps_fe) &&
+        ps_domain_lowered(ps_cpu))
+        return ASI_DIRECT_RESUME_POWER_S2R;
+    return ASI_DIRECT_RESUME_POWER_REFUSE;
+}
+
 int asi_direct_session_dart_resume_state(
     const struct asi_direct_session *session,
     uint64_t *const roots[ASI_DIRECT_STREAM_COUNT])

@@ -574,6 +574,27 @@ int asi_direct_s2r_dart_check(const struct asi_direct_s2r_dart_regs *before,
                               uint32_t streams, uint32_t *sid,
                               uint32_t *stray);
 
+/*
+ * May the D0 check read the display DARTs? ps_sys, ps_fe and ps_cpu are the
+ * PMGR power words of the three display domains. A domain that manages itself
+ * (AUTO_ENABLE with target f) reads an actual state of 0 whenever its load
+ * idles: DISP_CPU does so while the DCP waits for a message, which is how the
+ * boot chain leaves it. Such a domain is on. Linux takes the same words for
+ * "powered" before it restarts the DCP after hibernation.
+ *   ON      all three are on: go on to the roots.
+ *   S2R     all three read as s2r_power_down leaves them, and the session
+ *           remembers doing that: still ours, s2r_resume brings them back.
+ *   REFUSE  anything else: do not touch the DARTs.
+ */
+enum {
+    ASI_DIRECT_RESUME_POWER_ON = 0,
+    ASI_DIRECT_RESUME_POWER_S2R = 1,
+    ASI_DIRECT_RESUME_POWER_REFUSE = 2,
+};
+int asi_direct_session_resume_power(const struct asi_direct_session *session,
+                                    uint32_t ps_sys, uint32_t ps_fe,
+                                    uint32_t ps_cpu);
+
 /* Hibernation (S4) resume, F16. iBoot cold-booted DCP and rebuilt the DART
  * roots; Windows RAM, with our leaf tables and buffers, came back as it was.
  * dart_resume_state reads, through the roots the platform probed now, the

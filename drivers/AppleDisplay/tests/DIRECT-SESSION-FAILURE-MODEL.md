@@ -149,6 +149,11 @@ C21. A root entry written but not invalidated before the DART walks it.
     The simulator caches each DCP and PIODMA root page at every
     whole-stream invalidate, and DMA through an entry that differs from the
     cached one is a violation.
+C22. A cold boot judged to be our own S2R power-down. Child D3 comes before
+    the image, so the image always says DOMAINS_OFF, and a DCP that iBoot
+    started and that waits for work reads actual 0 with its power manager in
+    charge. Taking "actual 0" for "off" skips the restart, and the display
+    never comes back. The words must be read with the whole rule (P2).
 
 Fault injections (the code changed one fault at a time, then the
 j813-session suite rerun):
@@ -174,6 +179,9 @@ j813-session suite rerun):
 | external: target not retired | caught |
 | no client memset | not caught, and harmless: the client init during the start clears it. The memset is kept for a start that fails before that point |
 | republish skips its invalidate | not caught: the start maps SHMEM and invalidates before the firmware's first DMA, so C21 still passes. Kept, so the restart does not rely on that order |
+| resume power: "actual is not 0" means on | caught (C22) |
+| resume power: a parent that is off is ignored | caught |
+| resume power: S2R answered from the words or from s2r_state alone | caught, both |
 | republish skips its barriers | not observable on a single-threaded host. Checked by review |
 | rebase or republish accept a foreign root entry | cannot happen here: restart_cold has already refused MIXED (C1-C3). Kept as defense in depth |
 
@@ -189,11 +197,14 @@ P1. The service thread services a cold DCP between thaw and adapter D0,
     so the old session reads the new firmware's first messages. While
     Suspended it does not call the session.
 P2. The resume reads the DART or ASC while the display domains are off,
-    which raises an SError. With S2R on, all three PS actual states must be
-    non-zero first. If they are off after our own S2R power-down, the
-    resume is warm and s2r_resume handles it later. If they are off while
-    the session thought it was running, the run stops and nothing is
-    touched.
+    which raises an SError. The three PS words decide first
+    (asi_direct_session_resume_power, Linux's rule): a domain is on when its
+    parent is not off and it either reads fully on, or manages itself with
+    "fully on" as its target. Only then are the DARTs read. If all three
+    read the way our own S2R power-down leaves them and the session says it
+    did that, the resume is warm and s2r_resume handles it later. Anything
+    else stops the run and nothing is touched. The words go to the
+    DcpResumePs* values.
 P3. iBoot builds the new roots at a different PA. Each moved root is
     mapped and checked against OS RAM like at the start. A moved root
     whose slots still look like ours is refused.

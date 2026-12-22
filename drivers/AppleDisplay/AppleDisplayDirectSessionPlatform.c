@@ -2102,6 +2102,8 @@ typedef struct _DIRECT_SESSION_RUN {
     uint32_t ResumesCold;
     int32_t ResumeLastState;    /* J813S_RESUME_* */
     int32_t ResumeLastStatus;
+    /* Power words the last D0 check read: disp_sys, disp_fe, disp_cpu. */
+    uint32_t ResumePs[3];
     /* Item 75: this start's probe (the sid-23 runs), and the crash. */
     struct asi_direct_probe_result *Probe;
     volatile LONG CrashPending;
@@ -4583,7 +4585,8 @@ static VOID J813sStopTail(PDIRECT_SESSION_RUN Run)
 #define J813S_RESUME_COLD          1  /* iBoot cold-booted DCP: restarted */
 #define J813S_RESUME_MIXED         2  /* not ours to decide: stopped */
 #define J813S_RESUME_S2R_WARM      3  /* S2R domains still off: left to s2r_resume */
-#define J813S_RESUME_DOMAINS_OFF   4  /* domains off while running: stopped */
+#define J813S_RESUME_DOMAINS_OFF   4  /* domains neither on nor lowered by us:
+                                         stopped */
 #define J813S_RESUME_ATTACH        5  /* a stream did not attach: stopped */
 #define J813S_RESUME_ROOT_REFUSED  6  /* new root in OS RAM / unmappable / moved
                                          under live slots: stopped */
@@ -4591,11 +4594,12 @@ static VOID J813sStopTail(PDIRECT_SESSION_RUN Run)
 static VOID J813sWriteResumeTelemetry(const J813S_RUN *Run)
 {
     HANDLE Key = NULL;
-    static const PCWSTR Names[5] = {
+    static const PCWSTR Names[] = {
         L"DcpResumes", L"DcpResumesCold", L"DcpResumeLastState",
         L"DcpResumeLastStatus", L"DcpResumeLastStep",
+        L"DcpResumePsSys", L"DcpResumePsFe", L"DcpResumePsCpu",
     };
-    ULONG Vals[5];
+    ULONG Vals[RTL_NUMBER_OF(Names)];
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
@@ -4604,9 +4608,12 @@ static VOID J813sWriteResumeTelemetry(const J813S_RUN *Run)
     Vals[2] = (ULONG)Run->ResumeLastState;
     Vals[3] = (ULONG)Run->ResumeLastStatus;
     Vals[4] = Run->Session != NULL ? (ULONG)Run->Session->step : 0u;
+    Vals[5] = Run->ResumePs[0];
+    Vals[6] = Run->ResumePs[1];
+    Vals[7] = Run->ResumePs[2];
     if (!NT_SUCCESS(J813sOpenParamsKey(KEY_SET_VALUE, &Key)))
         return;
-    for (ULONG i = 0; i < 5u; i++) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(Names); i++) {
         UNICODE_STRING Name;
         RtlInitUnicodeString(&Name, Names[i]);
         (VOID)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Vals[i], sizeof(ULONG));
@@ -4626,19 +4633,22 @@ VOID AppleDisplayDirectOwnerSuspend(VOID)
     J813sUnlock(Run);
 }
 
-/* All three display domains report a non-zero actual state ([7:4]). Only
- * then may the DART and ASC pages be read (an SError otherwise). */
-static BOOLEAN J813sDisplayDomainsOn(PDIRECT_SESSION_CONTEXT C)
+/* Whether the DART and ASC pages may be read (an SError with the domains
+ * off): ASI_DIRECT_RESUME_POWER_*. Keeps the words for the telemetry. */
+static int J813sResumePower(J813S_RUN *Run)
 {
+    PDIRECT_SESSION_CONTEXT C = &Run->C;
     const struct asi_dcp_s2r_layout *L =
         C->S2rLayout != NULL ? C->S2rLayout : &asi_dcp_s2r_layout_t8142;
 
-    return (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys)) &
-            0xf0u) != 0u &&
-           (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe)) &
-            0xf0u) != 0u &&
-           (READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu)) &
-            0xf0u) != 0u;
+    Run->ResumePs[0] =
+        READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_sys));
+    Run->ResumePs[1] =
+        READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_fe));
+    Run->ResumePs[2] =
+        READ_REGISTER_ULONG((volatile ULONG *)(C->S2rPs + L->disp_cpu));
+    return asi_direct_session_resume_power(Run->Session, Run->ResumePs[0],
+                                           Run->ResumePs[1], Run->ResumePs[2]);
 }
 
 /* Mailbox ISR off, ring empty, staged message dropped: nothing the old
@@ -4709,15 +4719,17 @@ NTSTATUS AppleDisplayDirectOwnerResume(VOID)
     Run->Resumes++;
 
     /* 1. Power: the DART and the ASC are only readable with the domains on. */
-    if (C->S2rEnabled && C->S2rPs != NULL && !J813sDisplayDomainsOn(C)) {
-        if (Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
-            Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED) {
+    if (C->S2rEnabled && C->S2rPs != NULL) {
+        int Power = J813sResumePower(Run);
+
+        if (Power == ASI_DIRECT_RESUME_POWER_S2R) {
             State = J813S_RESUME_S2R_WARM;   /* we turned them off: still ours */
-        } else {
+            goto Done;
+        }
+        if (Power != ASI_DIRECT_RESUME_POWER_ON) {
             State = J813S_RESUME_DOMAINS_OFF;
             goto Refuse;
         }
-        goto Done;
     }
 
     /* 2. The roots the DARTs use now. Read only; refused as at the start. */

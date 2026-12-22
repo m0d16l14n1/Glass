@@ -45,6 +45,7 @@
 #define CRASHLOG_PA UINT64_C(0x100002cc000)
 #define OSLOG_IOVA UINT64_C(0x10000110000)
 #define OSLOG_PA UINT64_C(0x100002d4000)
+#define OSLOG_LOG_MSG ((UINT64_C(2) << 56) | 0x10u)
 #define GENMASK64(h, l) (((~UINT64_C(0)) >> (63 - (h))) & ~((UINT64_C(1) << (l)) - 1))
 
 /* ------------------------------------------------------------------ */
@@ -98,6 +99,8 @@ struct word {
 #define MAX_WORDS 4096u
 #define QUEUE 256u
 
+static struct asi_direct_session session;
+
 static struct sim {
     struct scenario sc;
     /* memory */
@@ -137,12 +140,15 @@ static struct sim {
     uint32_t system_started_mask;
     int last_system_started;
     int iop_acked, ap_on;
+    int s2r;                  /* the S2R stop is expected: 0x201 is legal */
+    int s2r_idle;             /* both sides went idle: the CPU may stop */
     unsigned app_started;     /* 0x20, 0x2d, 0x37 in order: count */
     int syslog_ready, ioreport_ready;
     uint64_t syslog_log, ioreport_msg;
     int syslog_echoed, ioreport_echoed;
     uint64_t syslog_late;
     int syslog_late_echoed;
+    int oslog_echoed;
     unsigned syslog_owed; /* items 88-95: extra SYSLOG_LOG echoes owed */
     uint64_t syslog_iova, ioreport_iova;
     /* AFK */
@@ -531,10 +537,10 @@ static void fw_system_started(uint8_t ep)
     case 4:
         fw_send(4, mgmt(1) | (UINT64_C(4) << 44));
         break;
-    case 8: /* OSLog placed; then a log message Linux never acks on t8142 */
+    case 8: /* OSLog placed; then a log message only an S2R session echoes */
         fw_send(8, (UINT64_C(1) << 56) | (UINT64_C(0x8000) << 36) |
                        (OSLOG_IOVA >> 12));
-        fw_send(8, (UINT64_C(2) << 56) | 0x10u);
+        fw_send(8, OSLOG_LOG_MSG);
         break;
     default:
         break;
@@ -547,6 +553,11 @@ static void fw_mgmt(uint64_t p)
 
     switch (type) {
     case 6: /* SET_IOP_PWR_STATE */
+        if (sim.s2r && !sim.ap_on && (p & 0xffff) == 0x201) {
+            sim.s2r_idle = 1;
+            fw_send(0, mgmt(7) | 0x201u);
+            break;
+        }
         if (sim.wake_seen || (p & 0xffff) != 0x220)
             violation("unexpected SET_IOP_PWR_STATE 0x%llx",
                       (unsigned long long)p);
@@ -614,6 +625,11 @@ static void fw_mgmt(uint64_t p)
     case 0xb: /* SET_AP_PWR_STATE */
         if (!sim.iop_acked)
             violation("AP power before IOP power");
+        if (sim.s2r && (p & 0xffff) == 0x201) {
+            sim.ap_on = 0;
+            fw_send(0, mgmt(0xb) | 0x201u);
+            break;
+        }
         if ((p & 0xffff) != 0x20)
             violation("AP power state 0x%llx", (unsigned long long)(p & 0xffff));
         sim.ap_on = 1;
@@ -1457,6 +1473,11 @@ static void fw_iomfb(uint64_t p)
         return;
     }
     ack_cmd();
+    if (strcmp(tag, "A534") == 0) {
+        static const uint8_t off[4] = {0};
+
+        async_enqueue("D572", off, sizeof(off), 4); /* powerUpDART(0) */
+    }
     if (strcmp(tag, "A412") == 0 && sim.sc.report_nits)
         report_nits(140);
 }
@@ -1483,7 +1504,18 @@ static void fw_deliver(uint64_t payload, uint32_t ep)
     case 0x37:
         fw_iomfb(payload);
         break;
-    default: /* 1 and 8 are placed, 0x2d is never answered */
+    case 8:
+        /* A session with the S2R stop echoes the OSLog counter (Linux:
+         * without the echo the DCP refuses its next idle); one without it
+         * never does. */
+        if (payload != OSLOG_LOG_MSG || sim.oslog_echoed ||
+            session.ops.s2r_power_down == NULL ||
+            session.ops.s2r_power_up == NULL)
+            violation("unexpected OSLog word 0x%llx",
+                      (unsigned long long)payload);
+        sim.oslog_echoed = 1;
+        break;
+    default: /* 1 is placed, 0x2d is never answered */
         violation("unexpected message on endpoint 0x%x: 0x%llx", ep,
                   (unsigned long long)payload);
     }
@@ -1946,7 +1978,6 @@ static const char *const expected_calls[] = {
 };
 #define EXPECTED_CALLS (sizeof(expected_calls) / sizeof(expected_calls[0]))
 
-static struct asi_direct_session session;
 
 static void run_full(const char *dir, const char *name,
                      const struct scenario *sc)
@@ -4654,6 +4685,40 @@ static void check_full_start_again(const char *name)
           session.dart_baseline.dcp_bitmap == 0x20u && !session.dart_stopped);
 }
 
+static unsigned s2r_downs;
+static unsigned s2r_ups;
+
+static int op_s2r_down(void *o)
+{
+    (void)o;
+    s2r_downs++;
+    return 0;
+}
+
+static int op_s2r_up(void *o)
+{
+    (void)o;
+    s2r_ups++;
+    return 0;
+}
+
+/* The panel is off: the whole S2R stop, as the platform runs it. */
+static void sim_s2r_suspend(void)
+{
+    unsigned downs = s2r_downs;
+
+    session.ops.s2r_power_down = op_s2r_down;
+    session.ops.s2r_power_up = op_s2r_up;
+    session.client.proto_v27_2 = 1;
+    sim.s2r = 1;
+    CHECK(asi_direct_session_s2r_suspend(&session) == ASI_DIRECT_SESSION_OK);
+    sim.s2r = 0;
+    CHECK(session.s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF && sim.s2r_idle &&
+          s2r_downs == downs + 1u && !session.serviceable);
+    if (sim.violations != 0)
+        fprintf(stderr, "s2r suspend: %s\n", sim.first_violation);
+}
+
 /* C1-C12, C17, C18: two resumes, the first after a D3 with the roots in the
  * same pages, the second with the panel left on and the roots moved. Each
  * runs the whole start again, shows Windows' surface at the saved level
@@ -4698,11 +4763,15 @@ static void run_cold_restart(const char *dir)
         if (!panel_was_on) {
             CHECK(asi_direct_owner_panel_power(&owner, &session, &gate, 0) == 0);
             /* C9: a suspend that never resumed before the image was written. */
-            session.s2r_state = ASI_DIRECT_S2R_FAULTED;
+            sim_s2r_suspend();
         }
         session.cursor_hw_visible = 1; /* C17 */
         sim_cold_boot((int)cycle);
         sim_roots(roots);
+        /* P2: the words a cold boot leaves, with the DCP idle. */
+        CHECK(asi_direct_session_resume_power(&session, 0x000020ffu,
+                                              0x000020ffu, 0x1000030fu) ==
+              ASI_DIRECT_RESUME_POWER_ON);
         CHECK(asi_direct_session_dart_resume_state(&session, roots) ==
               ASI_DIRECT_DART_RESUME_COLD);
         (void)asi_direct_session_restart_cold(&session, roots);
@@ -4730,6 +4799,78 @@ static void run_cold_restart(const char *dir)
         CHECK(sim.violations == 0 && session.cpu_writes_refused == 0);
     }
     write_transcript(dir, "j813-session-cold-restart", &session);
+}
+
+/* P2: the domains' own words decide, and what the image remembers of an S2R
+ * only names who lowered them. */
+static void run_resume_power(void)
+{
+    static const uint32_t on[] = {
+        0x000020ffu,  /* held on, no AUTO_ENABLE */
+        0x1f0003ffu,  /* AUTO_ENABLE, busy */
+        0x1000030fu,  /* AUTO_ENABLE, target f, idle: actual 0 */
+    };
+    static const uint32_t lowered[] = {
+        0x0f000100u,  /* as s2r_power_down left DISP_CPU */
+        0x00000300u,
+        0x0f000900u,  /* the parent went off as well */
+    };
+    static const uint32_t odd[] = {
+        0x000028ffu,  /* PARENT_OFF or still moving, whatever actual says */
+        0x1000080fu,
+        0x0000000fu,  /* asked to go on by hand, not there yet */
+        0x000000f0u + 0x00000800u,
+        0x10000000u,  /* AUTO_ENABLE with target 0: nobody here writes that */
+        0x00000044u,  /* a retention state */
+    };
+    static const enum asi_direct_s2r_state states[] = {
+        ASI_DIRECT_S2R_RUNNING, ASI_DIRECT_S2R_IDLE_OR_STOPPED,
+        ASI_DIRECT_S2R_DOMAINS_OFF, ASI_DIRECT_S2R_FAULTED,
+        ASI_DIRECT_S2R_REFUSED_OFF,
+    };
+    static struct asi_direct_session s;
+    uint32_t w[3];
+
+    for (unsigned k = 0; k < sizeof(states) / sizeof(states[0]); k++) {
+        int ours = states[k] == ASI_DIRECT_S2R_DOMAINS_OFF ||
+                   states[k] == ASI_DIRECT_S2R_FAULTED;
+
+        memset(&s, 0, sizeof(s));
+        s.s2r_state = states[k];
+        for (unsigned i = 0; i < 27u; i++)
+            CHECK(asi_direct_session_resume_power(&s, on[i % 3u],
+                      on[i / 3u % 3u], on[i / 9u]) ==
+                  ASI_DIRECT_RESUME_POWER_ON);
+        for (unsigned i = 0; i < 27u; i++)
+            CHECK(asi_direct_session_resume_power(&s, lowered[i % 3u],
+                      lowered[i / 3u % 3u], lowered[i / 9u]) ==
+                  (ours ? ASI_DIRECT_RESUME_POWER_S2R
+                        : ASI_DIRECT_RESUME_POWER_REFUSE));
+        for (unsigned at = 0; at < 3u; at++) {
+            for (unsigned i = 0; i < sizeof(odd) / sizeof(odd[0]); i++) {
+                w[0] = w[1] = w[2] = 0x000020ffu;
+                w[at] = odd[i];
+                CHECK(asi_direct_session_resume_power(&s, w[0], w[1], w[2]) ==
+                      ASI_DIRECT_RESUME_POWER_REFUSE);
+                w[0] = w[1] = w[2] = 0x0f000100u;
+                w[at] = odd[i];
+                CHECK(asi_direct_session_resume_power(&s, w[0], w[1], w[2]) ==
+                      ASI_DIRECT_RESUME_POWER_REFUSE);
+            }
+            /* One domain off under two that are on, and the reverse. */
+            w[0] = w[1] = w[2] = 0x000020ffu;
+            w[at] = 0x0f000100u;
+            CHECK(asi_direct_session_resume_power(&s, w[0], w[1], w[2]) ==
+                  ASI_DIRECT_RESUME_POWER_REFUSE);
+            w[0] = w[1] = w[2] = 0x0f000100u;
+            w[at] = 0x1000030fu;
+            CHECK(asi_direct_session_resume_power(&s, w[0], w[1], w[2]) ==
+                  ASI_DIRECT_RESUME_POWER_REFUSE);
+        }
+    }
+    CHECK(asi_direct_session_resume_power(NULL, 0x20ffu, 0x20ffu, 0x20ffu) ==
+          ASI_DIRECT_RESUME_POWER_REFUSE);
+    puts("resume power words: passed");
 }
 
 /* C3, C15: a foreign entry where one of our tables was, or a session that
@@ -5492,23 +5633,6 @@ static void run_scaled_external_scanout(void)
     CHECK(asi_direct_external_reconfigure(&ext, token, 256u, 192u, 1024u) == 0);
 }
 
-static unsigned s2r_downs;
-static unsigned s2r_ups;
-
-static int op_s2r_down(void *o)
-{
-    (void)o;
-    s2r_downs++;
-    return 0;
-}
-
-static int op_s2r_up(void *o)
-{
-    (void)o;
-    s2r_ups++;
-    return 0;
-}
-
 /* Failure model S1: on a firmware whose S2R tags are not known (27.3) the
  * suspend sends nothing and powers nothing down; the session keeps running. */
 static void run_s2r_firmware_gate(void)
@@ -5674,6 +5798,7 @@ int main(int argc, char **argv)
     for (unsigned fault = 0; fault < 9u; fault++)
         run_external_scanout(dir, fault);
     run_external_brightness_and_sleep();
+    run_resume_power();
     run_cold_restart(dir);
     run_cold_restart_refused();
     run_cold_restart_fails();
