@@ -3779,6 +3779,48 @@ static BOOLEAN AgxwMapArgumentsValidLocked(PAGXW_ADAPTER Adapter, const DXGKARG_
                                        Args->MapApertureSegment.hAllocation);
 }
 
+/* The device a MAP names owns the entry: its handle and, N3, its process as
+ * of now, so no later lookup reads the device. NULL (the primary, a system
+ * mapping) names no owner. DeviceLock held; the MAP validated the device. */
+static VOID AgxwApertureRecordOwnerLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_APERTURE_MAPPING Mapping, HANDLE Device)
+{
+    Mapping->Device = Device;
+    Mapping->OwnerProcess = Device != NULL ? ((PAGXW_DEVICE)Device)->KmdProcess : NULL;
+    Mapping->OwnerProcessOrdinal =
+        Mapping->OwnerProcess != NULL ? AgxwProcessOrdinalLocked(Adapter, Mapping->OwnerProcess) : 0u;
+}
+
+/* What keeps the MAP from being an exact replay of the live entry it falls
+ * on (AGXW_APERTURE_DIFFERS_*, 0: it is one). DeviceLock held. */
+static uint32_t AgxwMapReplayDiffersLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_APERTURE_MAPPING *Mapping, const DXGKARG_BUILDPAGINGBUFFER *Args)
+{
+    const HANDLE allocation = Args->MapApertureSegment.hAllocation;
+    struct agxw_aperture_identity entry;
+    struct agxw_aperture_identity request;
+    BOOLEAN same_pages;
+
+    entry.offset = (uint64_t)Mapping->OffsetInPages;
+    entry.pages = (uint64_t)Mapping->NumberOfPages;
+    entry.device = (uint64_t)(ULONG_PTR)Mapping->Device;
+    entry.allocation = (uint64_t)(ULONG_PTR)Mapping->Allocation;
+    entry.stamp = Mapping->AllocationStamp;
+    entry.flags = Mapping->MapFlags;
+    request.offset = (uint64_t)Args->MapApertureSegment.OffsetInPages;
+    request.pages = (uint64_t)Args->MapApertureSegment.NumberOfPages;
+    request.device = (uint64_t)(ULONG_PTR)Args->MapApertureSegment.hDevice;
+    request.allocation = (uint64_t)(ULONG_PTR)allocation;
+    request.stamp = AgxwAllocationStampLocked(Adapter, allocation);
+    request.flags = Args->MapApertureSegment.Flags.Value;
+    if (allocation != NULL && entry.allocation == request.allocation && entry.stamp != request.stamp)
+        (VOID)InterlockedIncrement(&Adapter->PagingLedgerStampMismatches);
+    same_pages = AgxwApertureSnapshotMatchesLocked(
+        Adapter, Args->MapApertureSegment.OffsetInPages, Args->MapApertureSegment.NumberOfPages,
+        Args->MapApertureSegment.pMdl, Args->MapApertureSegment.MdlOffset);
+    return agxw_aperture_replay_differs(&entry, &request, same_pages ? 1u : 0u);
+}
+
 static NTSTATUS AgxwMapApertureSegment(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
     BOOLEAN OwnerForced)
@@ -3805,30 +3847,22 @@ static NTSTATUS AgxwMapApertureSegment(
      * (host-tested); nothing changes unless the plan returns OK.
      *
      * Rule C (MEMORY-MODEL.md R3; integration/j813-paging-model case c4): an
-     * exact replay changes nothing, so it is answered before any owner is
-     * asked. A duplicate Map callback is harmless and can occur while VidMm
-     * rebuilds a paging buffer; refusing it because the owner is busy was a
-     * refusal of a legal request, which dxgmms2 bugchecks on. Any different
-     * overlap would destroy PFN provenance for one of the mappings and is
-     * refused atomically. */
+     * exact replay changes no translation, so it is answered before any owner
+     * is asked. A duplicate Map callback is harmless and can occur while VidMm
+     * rebuilds a paging buffer or makes its mappings again after a power-down;
+     * refusing it because the owner is busy was a refusal of a legal request,
+     * which dxgmms2 bugchecks on. It may name another device than the first
+     * MAP did (agxw_aperture_replay_differs); the entry then has that owner,
+     * as a new mapping would. Its generation stays: display references name
+     * the mapping by it, and the pages are the same. Any different overlap
+     * would destroy PFN provenance for one of the mappings and is refused
+     * atomically. */
     AgxwApertureLedger(Adapter, &ledger);
     result = agxw_aperture_map_plan(&ledger, (uint64_t)offset, (uint64_t)pages, &plan);
     if (result == AGXW_APERTURE_MAP_REPLAY) {
         overlap = &Adapter->ApertureMappings[plan.live_index];
-        if (overlap->OffsetInPages == offset &&
-            overlap->NumberOfPages == pages &&
-            overlap->Device == Args->MapApertureSegment.hDevice &&
-            /* Point 2(a): the same allocation, not only the same handle. */
-            (Args->MapApertureSegment.hAllocation == NULL
-                 ? overlap->Allocation == NULL
-                 : AgxwMappingIsAllocationLocked(
-                       Adapter, overlap, Args->MapApertureSegment.hAllocation,
-                       AgxwAllocationStampLocked(Adapter, Args->MapApertureSegment.hAllocation))) &&
-            overlap->MapFlags == Args->MapApertureSegment.Flags.Value &&
-            AgxwApertureSnapshotMatchesLocked(
-                Adapter, offset, pages,
-                Args->MapApertureSegment.pMdl,
-                Args->MapApertureSegment.MdlOffset)) {
+        if (AgxwMapReplayDiffersLocked(Adapter, overlap, Args) == 0u) {
+            AgxwApertureRecordOwnerLocked(Adapter, overlap, Args->MapApertureSegment.hDevice);
             return STATUS_SUCCESS;
         }
         return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_NOT_REPLAY,
@@ -3901,18 +3935,11 @@ static NTSTATUS AgxwMapApertureSegment(
     if (Adapter->ApertureMappingGeneration == 0u)
         Adapter->ApertureMappingGeneration++;
     overlap->Generation = Adapter->ApertureMappingGeneration;
-    overlap->Device = Args->MapApertureSegment.hDevice;
     overlap->Allocation = Args->MapApertureSegment.hAllocation;
     /* M2: the MAP's own handle, validated live above, read through only here. */
     overlap->ResolvedAllocation = AgxwAllocationResolveLocked(Adapter, Args->MapApertureSegment.hAllocation);
     overlap->AllocationStamp = AgxwAllocationStampLocked(Adapter, Args->MapApertureSegment.hAllocation);
-    /* N3: the device is the MAP's own, validated live above. */
-    overlap->OwnerProcess = Args->MapApertureSegment.hDevice != NULL
-                                ? ((PAGXW_DEVICE)Args->MapApertureSegment.hDevice)->KmdProcess
-                                : NULL;
-    overlap->OwnerProcessOrdinal = overlap->OwnerProcess != NULL
-                                       ? AgxwProcessOrdinalLocked(Adapter, overlap->OwnerProcess)
-                                       : 0u;
+    AgxwApertureRecordOwnerLocked(Adapter, overlap, Args->MapApertureSegment.hDevice);
     overlap->MapFlags = Args->MapApertureSegment.Flags.Value;
     overlap->InUse = TRUE;
     AgxwApertureSnapshotMapLocked(
