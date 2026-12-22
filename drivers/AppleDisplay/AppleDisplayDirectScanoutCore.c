@@ -741,6 +741,37 @@ int asi_direct_external_cold_restarted(struct asi_direct_external *b)
     return b->closed ? ASI_DIRECT_SESSION_ERR_STATE : ASI_DIRECT_SESSION_OK;
 }
 
+int asi_direct_external_release_dark(struct asi_direct_external *b,
+    const struct asi_direct_owner *o)
+{
+    struct asi_direct_external_surface *f;
+
+    if (b == NULL || o == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (!b->active || b->closed || b->closing || !healthy(b))
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    if (o->panel_on || b->pending || b->cursor_pending || b->internal_op)
+        return ASI_DIRECT_SESSION_ERR_BUSY;
+    if (b->current == 0)
+        return ASI_DIRECT_SESSION_OK;
+    f = find(b, b->current);
+    if (f == NULL)
+        return ASI_DIRECT_SESSION_ERR_STATE;
+    /* R4: only a swap that replaced the surface, or a cold restart, says the
+     * pipe is done with this slot. A blank alone does not. */
+    if ((b->session->live_slots & (UINT32_C(1) <<
+            ((f->fb.iova - b->session->board->arena_base) / WINDOW))) != 0)
+        return ASI_DIRECT_SESSION_ERR_BUSY;
+    f->retired = 1;
+    if (b->previous == b->current)
+        b->previous = 0;
+    if (b->target == b->current)
+        b->target = 0;
+    b->current = 0;
+    b->generation++;
+    return ASI_DIRECT_SESSION_OK;
+}
+
 int asi_direct_external_cursor_present(struct asi_direct_external *b,
     const struct asi_direct_owner *o, uint32_t *submit_ret_out)
 {

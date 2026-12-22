@@ -4773,14 +4773,33 @@ static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
                         lost = TRUE;
                     }
                 } else {
-                    (VOID)InterlockedExchange(&Adapter->DisplayPresentSubmitting, 0);
-                    if (handoff_status == STATUS_GRAPHICS_PRESENT_OCCLUDED) {
-                        /* Panel is powered off or source is occluded: defer
-                         * without permanently poisoning DisplayPathLost = 1. */
-                        deferred = TRUE;
-                        continue;
+                    PAGXW_DISPLAY_SCANOUT_SURFACE old_surface;
+
+                    if (handoff_status != STATUS_GRAPHICS_PRESENT_OCCLUDED) {
+                        (VOID)InterlockedExchange(
+                            &Adapter->DisplayPresentSubmitting, 0);
+                        lost = TRUE;
+                    } else {
+                        /* Panel is powered off or source is occluded. The
+                         * display may still have let the surface go, because
+                         * nothing scans it (after a cold restart of the DCP).
+                         * If not, defer without permanently poisoning
+                         * DisplayPathLost = 1. */
+                        retired = 0u;
+                        if (!NT_SUCCESS(Adapter->DisplayScanoutInterface.QuerySurfaceRetired(
+                                Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
+                                surface->Handle, &retired)) || retired == 0u) {
+                            (VOID)InterlockedExchange(
+                                &Adapter->DisplayPresentSubmitting, 0);
+                            deferred = TRUE;
+                            continue;
+                        }
+                        old_surface = Adapter->DisplayCurrentScanoutSurface;
+                        Adapter->DisplayCurrentScanoutSurface = NULL;
+                        AgxwDisplaySurfaceSetActive(Adapter, old_surface, FALSE);
+                        (VOID)InterlockedExchange(
+                            &Adapter->DisplayPresentSubmitting, 0);
                     }
-                    lost = TRUE;
                 }
             } else {
                 lost = TRUE;

@@ -154,6 +154,14 @@ C22. A cold boot judged to be our own S2R power-down. Child D3 comes before
     started and that waits for work reads actual 0 with its power manager in
     charge. Taking "actual 0" for "off" skips the restart, and the display
     never comes back. The words must be read with the whole rule (P2).
+C23. The external surface that was on screen stays current while the panel
+    is off, and only a swap replaces it. Windows asks for its pages back
+    before the panel comes on, waits, and gives up. With no surface asked for
+    and the panel off, release_dark retires it without a swap, but only when
+    its live_slots bit is clear (the restart cleared it): a blank on a
+    firmware that still runs does not prove that the pipe is done with it.
+    While the domains are off nothing is released, since the DART could not
+    be flushed.
 
 Fault injections (the code changed one fault at a time, then the
 j813-session suite rerun):
@@ -182,6 +190,9 @@ j813-session suite rerun):
 | resume power: "actual is not 0" means on | caught (C22) |
 | resume power: a parent that is off is ignored | caught |
 | resume power: S2R answered from the words or from s2r_state alone | caught, both |
+| dark release: no live_slots check | caught (C23) |
+| dark release: with the panel on, or with the domains off | caught, both |
+| dark release: surface not marked retired | caught |
 | republish skips its barriers | not observable on a single-threaded host. Checked by review |
 | rebase or republish accept a foreign root entry | cannot happen here: restart_cold has already refused MIXED (C1-C3). Kept as defense in depth |
 

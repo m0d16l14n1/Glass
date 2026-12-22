@@ -62,6 +62,14 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
  * floor follows the new firmware. The caller then re-presents with
  * asi_direct_external_panel_power(b, o, g, 1). */
 int asi_direct_external_cold_restarted(struct asi_direct_external *b);
+/* Retire the current surface while the panel is off and the firmware scans
+ * nothing of ours, so its pages can be unmapped without a swap. BUSY while
+ * the panel is on, a swap is pending, or the pipe may still read the
+ * surface; STATE while the display domains are off (the DART cannot be
+ * flushed then). The next panel-on shows the owner's own surface until the
+ * next present. */
+int asi_direct_external_release_dark(struct asi_direct_external *b,
+    const struct asi_direct_owner *o);
 /* Submit an async cursor-only swap re-presenting the currently active primary
  * surface with the session's updated cursor plane. Does not disturb external
  * completion events or primary retirement. */

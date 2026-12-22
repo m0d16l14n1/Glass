@@ -5050,7 +5050,15 @@ NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     } else if (!Run->Owner.panel_on) {
         /* Child D3 deliberately keeps external mappings intact; return
          * OCCLUDED so the GPU flip worker retires cleanly without waking the
-         * panel against Windows' display power policy. */
+         * panel against Windows' display power policy.
+         *
+         * No surface at all means the caller wants the current one released.
+         * The panel shows nothing, so no swap is needed once the pipe is done
+         * with it, as after a cold restart: QuerySurfaceRetired then says so.
+         * In every other case the surface stays current, as before. */
+        if (Handle == NULL)
+            (VOID)asi_direct_external_release_dark(&Run->External,
+                                                 &Run->Owner);
         Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
     } else {
         uint32_t FrameDoneBefore =
