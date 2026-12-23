@@ -35,6 +35,7 @@
 #define HV_STANDBY_CTL_EXIT         2ULL
 #define HV_STANDBY_CTL_SOC_SMC_BUFFER 7ULL /* x2: the SMC owner's buffer, 0 = none */
 #define HV_STANDBY_CTL_SOC_MTP_AP_POWER 8ULL /* x2: 0 status, 1 idle, 2 on */
+#define HV_STANDBY_CTL_SOC_DETAIL   11ULL /* bit 63 valid: what the EXIT answer has no room for */
 #define HV_AURASLP_MAGIC            0x41555241534C5000ULL /* "AURASLP\0" */
 #define HV_AURASLP_QUERY            0ULL
 #define HV_AURASLP_PREPARE          1ULL
@@ -1900,6 +1901,11 @@ StandbyTrace(BOOLEAN Force)
         v = (ULONG)(q >> 32);
         RtlInitUnicodeString(&name, L"StandbyHvEntries");
         (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+        q = AuraStandbyCtl(HV_STANDBY_CTL_SOC_DETAIL);
+        if ((q >> 63) != 0) {
+            RtlInitUnicodeString(&name, L"StandbySocDetail");
+            (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_QWORD, &q, sizeof(q));
+        }
     }
     SocGateTrace();
 }
