@@ -34,6 +34,9 @@
 #define TEST_REGISTRATION (0x127430u - 0x4c000u)
 #define TEST_SCHEDULER_POINTERS (0x1257e0u - 0x4c000u)
 #define TEST_CTX 5u
+/* Submitted counts of the job's allocators: shader pool and parameter buffer. */
+#define TEST_POOL_SUBMITTED 0x20000u
+#define TEST_PB_SUBMITTED 0x14000u
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -105,6 +108,9 @@ struct test_env
     uint8_t *uma_table;
     uint32_t pending_poll_reports;
     uint32_t pending_poll_frag_signals;
+    /* The allocators' submitted counts as they stood at the newest doorbell. */
+    uint64_t pool_at_doorbell;
+    uint32_t pb_at_doorbell;
 };
 
 static uint8_t *env_alloc(struct test_env *e, uint64_t bytes, uint64_t *pa_out)
@@ -231,6 +237,11 @@ int agxw_g17_boot_send_control(struct agxw_g17_boot *b, uint32_t role, uint64_t 
     if (e != NULL)
     {
         e->doorbells++;
+        if (e->job.graph.cpu != NULL)
+        {
+            e->pool_at_doorbell = rd64(e->job.graph.cpu, TEST_POOL_SUBMITTED);
+            e->pb_at_doorbell = rd32(e->job.graph.cpu, TEST_PB_SUBMITTED);
+        }
         /* First doorbell during agxw_g17_job_open is install(): acknowledge queues 10/11. */
         if (!e->auto_install_done && e->job.queues.cpu != NULL)
         {
@@ -486,6 +497,15 @@ static int setup_env(struct test_env *e)
     return 0;
 }
 
+/* Every render counts two shader pool stages and one parameter buffer use, every
+ * dispatch one stage, and the newest doorbell already saw them. */
+static int submissions_counted(const struct test_env *e, uint32_t renders, uint32_t dispatches)
+{
+    const uint64_t pool = 2u * (uint64_t)renders + dispatches;
+    return rd64(e->job.graph.cpu, TEST_POOL_SUBMITTED) == pool && e->pool_at_doorbell == pool &&
+           rd32(e->job.graph.cpu, TEST_PB_SUBMITTED) == renders && e->pb_at_doorbell == renders;
+}
+
 /* Simulate firmware completing generation `gen`.
  * If `drain_to_idle` is 0, keep JOB_LIST non-empty and outer/inner behind
  * to verify pipelined retirement while later generations remain active. */
@@ -605,6 +625,7 @@ static void test_pipeline_depth2_depth4_depth8(void)
     }
     check(e->job.desc_ring.cpu != NULL && e->job.desc_ring.bytes == TEST_DESC_RING_BYTES,
           "desc_ring allocated");
+    check(submissions_counted(e, 1u, 0u), "gen 1 counted on both allocators before the install doorbell");
     {
         uint64_t pa_hi = 0, pte_hi = 0, pa_lo = 0, pte_lo = 0;
         check(agxw_kernel_uat_translate(&e->boot.mapper, TEST_DESC_RING_HIGH, &pa_hi, &pte_hi) == 0 &&
@@ -624,6 +645,7 @@ static void test_pipeline_depth2_depth4_depth8(void)
     r = agxw_g17_job_submit(&e->job, NULL, 0u, 0x1001u, NULL);
     check(r == 0 && e->job.inflight_count == 1u && e->job.inflight_generation == 1u,
           "gen 1 submitted solo");
+    check(submissions_counted(e, 1u, 0u), "gen 1 is counted once");
     check(agxw_g17_job_can_pipeline(&e->job, cmd_same, sizeof(cmd_same)) == 0,
           "cannot pipeline behind gen 1 before gen 1 retires");
 
@@ -644,6 +666,7 @@ static void test_pipeline_depth2_depth4_depth8(void)
     check(r == 0 && e->job.inflight_count == 1u && e->job.inflight_generation == 2u &&
               e->job.submitted_generation == 2u,
           "gen 2 submitted to slot 1");
+    check(submissions_counted(e, 2u, 0u), "gen 2 counted on both allocators");
 
     /* Geometry-mismatch and split-mode refusal checks while in flight. */
     check(agxw_g17_job_can_pipeline(&e->job, cmd_same2, sizeof(cmd_same2)) == 1,
@@ -835,6 +858,7 @@ static void test_pipeline_depth2_depth4_depth8(void)
         check(e->job.inflight_count == 0u && e->job.generation == wrap_end &&
                   agxw_g17_job_retirement_proven(&e->job) == 1,
               "full-depth pipeline drained cleanly to idle");
+        check(submissions_counted(e, wrap_end, 0u), "every accepted render counted, the refused one not");
     }
 
     env_free_all(e);
@@ -1444,6 +1468,7 @@ static void test_compute_pipeline_depth8_and_wrap(void)
     build_compute_cmd(comp_cmd, AGXW_G17_COMPUTE_VISIBLE_COMPLETION, cdm_va, 48u);
     check(agxw_g17_job_submit_compute_ex(&e->job, comp_cmd, sizeof(comp_cmd), NULL, 201u) == 0,
           "compute pipe: compute gen 1 (install) submitted");
+    check(submissions_counted(e, 1u, 1u), "compute pipe: gen 1 counted before the install doorbell");
     check(agxw_g17_job_can_pipeline_compute(&e->job) == 0,
           "compute pipe: cannot pipeline during COMPUTE_INSTALL");
     fw_ack_compute_install(e);
@@ -1549,6 +1574,7 @@ static void test_compute_pipeline_depth8_and_wrap(void)
               agxw_g17_job_retirement_proven(&e->job) == 1 &&
               agxw_g17_job_handoff_ready(&e->job) == 1,
           "compute pipe: full drain proven and handoff ready");
+    check(submissions_counted(e, 1u, 13u), "compute pipe: every dispatch counted once");
 
     env_free_all(e);
     free(e);
@@ -1710,6 +1736,71 @@ static void test_layered_render_and_zls(void)
     }
 }
 
+/* A desktop's order: a dispatch opens the job, the first render installs the
+ * graphics queues later. */
+static void test_compute_first_submission_counts(void)
+{
+    struct test_env *e = (struct test_env *)calloc(1u, sizeof(*e));
+    struct agxw_g17_job_vm vm;
+    struct agxw_g17_job_ops jops;
+    uint8_t render_cmd[AGXW_G17_UAPI_RENDER_SIZE];
+    uint8_t comp_cmd[AGXW_G17_UAPI_COMPUTE_SIZE];
+    uint8_t *cdm_page;
+    uint64_t cdm_pa = 0u, tag = 0u;
+    const uint64_t cdm_va = UINT64_C(0x1000108000);
+    static const struct ntasi_agx_uat_prot rw = {1, 2, 1, 0, 2, 0, 1};
+    struct ntasi_agx_uat_path_snapshot journal[1];
+
+    check(e != NULL && setup_env(e) == 0, "compute first: setup_env succeeded");
+    if (e == NULL)
+        return;
+    cdm_page = env_alloc(e, TEST_PAGE, &cdm_pa);
+    write_valid_cdm_stream(cdm_page);
+    check(agxw_kernel_uat_map_pages(&e->user_vm, cdm_va, &cdm_pa, 1u, &rw, journal, 1u) == 0,
+          "compute first: CDM stream page mapped");
+    memset(&vm, 0, sizeof(vm));
+    vm.mapper = &e->user_vm;
+    vm.context = TEST_CTX;
+    vm.ttb0 = rd64(e->ttbs, (size_t)TEST_CTX * 16u);
+    vm.ttb1 = rd64(e->ttbs, (size_t)TEST_CTX * 16u + 8u);
+    memset(&jops, 0, sizeof(jops));
+    jops.context = e;
+    jops.allocate = job_allocate;
+    jops.read_physical = test_read_physical;
+    build_render_cmd(render_cmd, 256u, 256u, 1u, 1u, UINT64_C(0x1000100000));
+    build_compute_cmd(comp_cmd, AGXW_G17_COMPUTE_VISIBLE_COMPLETION, cdm_va, 48u);
+
+    check(agxw_g17_job_open_compute(&e->job, &e->boot, &jops, e->gfx_data, &vm, comp_cmd,
+                                    sizeof(comp_cmd)) == 0,
+          "compute first: open_compute succeeded");
+    check(agxw_g17_job_submit_compute_ex(&e->job, comp_cmd, sizeof(comp_cmd), NULL, 1u) == 0,
+          "compute first: dispatch submitted");
+    check(submissions_counted(e, 0u, 1u), "compute first: the dispatch is counted once");
+    fw_ack_compute_install(e);
+    check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_PENDING,
+          "compute first: install acknowledged");
+    fw_complete_compute_gen(e, 1u, 1, 2000u, 2500u);
+    check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED && tag == 1u,
+          "compute first: dispatch retired");
+    /* The fake firmware answers the graphics install on the next doorbell. */
+    e->auto_install_done = 0;
+    check(agxw_g17_job_prepare_graphics(&e->job, render_cmd, sizeof(render_cmd)) == 0,
+          "compute first: graphics queues installed");
+    check(agxw_g17_job_submit(&e->job, render_cmd, sizeof(render_cmd), 2u, NULL) == 0,
+          "compute first: first render submitted");
+    check(submissions_counted(e, 1u, 1u), "compute first: the first render is counted once");
+    fw_complete_gen(e, 1u, 1, 3000u, 3100u, 3200u, 3300u);
+    check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED && tag == 2u,
+          "compute first: first render retired");
+    check(agxw_g17_job_prepare_graphics(&e->job, render_cmd, sizeof(render_cmd)) == 0 &&
+              agxw_g17_job_submit(&e->job, render_cmd, sizeof(render_cmd), 3u, NULL) == 0,
+          "compute first: second render submitted");
+    check(submissions_counted(e, 2u, 1u), "compute first: the second render is counted once");
+    env_free_all(e);
+    free(e);
+    g_active_env = NULL;
+}
+
 int main(void)
 {
     test_memory_plan();
@@ -1719,6 +1810,7 @@ int main(void)
     test_compute_resource_planning();
     test_compute_matrix_descriptor_and_sksm();
     test_compute_pipeline_depth8_and_wrap();
+    test_compute_first_submission_counts();
     test_layered_render_and_zls();
     if (g_failures != 0)
     {

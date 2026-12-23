@@ -1921,8 +1921,22 @@ static int owned_stamps(struct agxw_g17_job *j, uint32_t generation)
     return 0;
 }
 
+/* Count a submission on the job's allocators, before any record names it: a
+ * render uses the shader pool once per stage (TA, fragment) and the parameter
+ * buffer once, a compute dispatch the shader pool once. The firmware counts
+ * finished stages at USC owner +0x54, so a stage still to come must already be
+ * counted: a pool whose two counts are equal has nothing outstanding. */
+static void count_submission(struct agxw_g17_job *j, int render)
+{
+    uint8_t *g = j->graph.cpu;
+    put64(g, USC_INNER, get64(g, USC_INNER) + (render ? 2u : 1u));
+    if (render)
+        put32(g, PM_COUNTER, get32(g, PM_COUNTER) + 1u);
+    barrier(j);
+}
+
 /* graphics_usc.rs encode_initial_owner(HIGH + USC_INNER, ..): the owner of an
- * all-free pool, and inner = 1 (the open and the hand-off scrub). */
+ * all-free pool with nothing submitted (the open and the hand-off scrub). */
 #define USC_OWNER_BYTES 0x70u
 static void encode_usc_owner(struct agxw_g17_job *j, uint8_t *g)
 {
@@ -1937,7 +1951,7 @@ static void encode_usc_owner(struct agxw_g17_job *j, uint8_t *g)
                                           {0x24, UNIT_COUNT}, {0x2c, UNIT_COUNT},
                                           {0x40, 4},     {0x48, USC_BLOCKS * 8u},
                                           {0x5c, 0},     {0x60, 2}};
-    put32(g, USC_INNER, 1u);
+    put64(g, USC_INNER, 0u);
     memset(o, 0, USC_OWNER_BYTES);
     for (unsigned i = 0; i < 10u; i++)
         put32(o, words[i][0], words[i][1]);
@@ -1981,7 +1995,7 @@ static int encode_allocator_records(struct agxw_g17_job *j, uint8_t *g)
     put32(g, PM_SHARED, nb);
     put32(g, PM_SHARED + 4u, nb);
     put32(g, PM_SHARED + 0x60u, 1u);
-    put32(g, PM_COUNTER, 1u);
+    put32(g, PM_COUNTER, 0u);
     put32(g, PM + 0xcu, PB_HARDWARE_ID);
     put32(g, PM + 0x30u, (uint32_t)PB_PAGE_LIST_BYTES);
     put32(g, PM + 0x34u, pages);
@@ -2624,6 +2638,7 @@ static int install(struct agxw_g17_job *j)
         if (ptr[0] || ptr[1] || ctl[0] != 0xffffu || ctl[1] != 0u)
             return fail(j, AGXW_G17_JOB_ERR_BUSY, ctl[0]);
     }
+    count_submission(j, 1); /* generation 1, which publish() puts on these queues */
     if ((status = publish_records(j, start, 1)) != 0 || (status = doorbell(j)) != 0)
         return status;
     enter(j, AGXW_G17_JOB_STAGE_INSTALL_POLL);
@@ -4043,6 +4058,7 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
             command != NULL &&
             ((j->render_flags & AGXW_G17_RENDER_FRAGMENT_BARRIERS) != 0u ||
              (barriers_valid != 0u && vdm_barrier == AGXW_G17_UAPI_BARRIER_NONE));
+        count_submission(j, 1);
         if ((status = publish_next_draw(j, generation, pipelined, early_tiling)) != 0)
             goto failed;
     }
@@ -4935,6 +4951,7 @@ int agxw_g17_job_submit_compute_ex(struct agxw_g17_job *j, const void *payload, 
     /* From the first queue-12 write on, failures fault (device lost). */
     compute_owner(j, &owner);
     j->compute_submits++;
+    count_submission(j, 0);
     if (generation == 1u)
     {
         enter(j, AGXW_G17_JOB_STAGE_COMPUTE_INSTALL);
