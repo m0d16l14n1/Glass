@@ -76,6 +76,9 @@
  * watchdog). It was 25 s, all of it inside DeviceLock: every other process's
  * submit, DWM's included, and a TDR's AgxwG17RenderTimeout waited behind it. */
 #define AGXW_G17R_DESTROY_WAIT_MS 1000u
+/* A TDR's wait for work the firmware has not halted: well inside the 5 s
+ * dxgkrnl gives the DDI (TdrDdiDelay). */
+#define AGXW_G17R_TDR_FINISH_100NS (2000ull * 10000ull)
 /* G15H hang hand-off (AgxwG17rHangWatchLocked): an unreported G17 head this
  * old, with the firmware not halted, is reported FAULTED with
  * ADAPTER_RESET_REQUIRED so dxgkrnl runs its TDR path whatever TdrDelay or
@@ -818,6 +821,14 @@ static BOOLEAN AgxwG17rIsV27Recoverable(const struct agxw_g17_boot *Boot)
                             Boot->config.is_g16x != 0u || Boot->config.is_g18g != 0u);
 }
 
+/* Every chip whose stopped GPU can be started again in place: the ones above,
+ * and the ones whose firmware halts the GPU and waits for the host
+ * (agxw_g17_job_recover). The latter keep their own queue and target rules. */
+static BOOLEAN AgxwG17rCanRecover(const struct agxw_g17_boot *Boot)
+{
+    return AgxwG17rIsV27Recoverable(Boot) || agxw_g17_boot_recoverable(Boot);
+}
+
 static struct agxw_g15_recover_diag *AgxwG17rV27RecoverDiag(struct agxw_g17_boot *Boot)
 {
     if (Boot == NULL)
@@ -848,6 +859,9 @@ static BOOLEAN AgxwG17rV27Halted(struct agxw_g17_boot *Boot)
         return agxw_g14_v27_2_boot_halted(Boot) != 0;
     if (Boot->config.is_g15c != 0u)
         return agxw_g15_boot_halted(Boot) != 0;
+    /* A halt stays reported by the poll until it is answered. */
+    if (agxw_g17_boot_recoverable(Boot))
+        return agxw_g17_boot_poll(Boot) != 0;
     return FALSE;
 }
 
@@ -863,6 +877,8 @@ static int AgxwG17rV27BootRecover(struct agxw_g17_boot *Boot)
         return agxw_g14_v27_2_boot_recover(Boot, 0, NULL, NULL);
     if (Boot->config.is_g15c != 0u)
         return agxw_g15_boot_recover(Boot, 0, NULL, NULL);
+    if (agxw_g17_boot_recoverable(Boot))
+        return agxw_g17_boot_recover(Boot, NULL, NULL);
     return AGXW_G17_BOOT_ERR_STATE;
 }
 
@@ -878,6 +894,8 @@ static int AgxwG17rV27JobRecover(struct agxw_g17_job *Job)
         return agxw_g14_v27_2_job_recover(Job);
     if (Job->boot->config.is_g15c != 0u)
         return agxw_g15_job_recover(Job);
+    if (agxw_g17_boot_recoverable(Job->boot))
+        return agxw_g17_job_recover(Job);
     return AGXW_G17_JOB_ERR_STATE;
 }
 
@@ -889,6 +907,8 @@ static VOID AgxwG17rV27JobFailStop(struct agxw_g17_job *Job, int Result, uint64_
         agxw_g14_v27_2_job_fail_stop(Job, Result, Detail);
     else if (Job->boot->config.is_g15c != 0u)
         agxw_g15_job_fail_stop(Job, Result, Detail);
+    else if (agxw_g17_boot_recoverable(Job->boot))
+        agxw_g17_job_fail_stop(Job, Result);
 }
 
 static int AgxwG17rV27JobService(struct agxw_g17_job *Job, uint64_t *Tag)
@@ -905,6 +925,18 @@ static int AgxwG17rV27JobService(struct agxw_g17_job *Job, uint64_t *Tag)
         return agxw_g15_job_service(Job, Tag);
     return agxw_g17_job_service(Job, Tag);
 }
+
+/* The registry value AgxwG17Recovery: what the in-place GPU recovery did since
+ * the firmware started. */
+#define AGXW_G17R_RECOVERY_MAGIC 0x52373147u /* 'G17R' */
+typedef struct _AGXW_G17R_RECOVERY_RECORD {
+    ULONG Magic;
+    ULONG Bytes;
+    ULONG Recoveries;    /* same-boot recoveries of the render path */
+    ULONG ContextFaults; /* reported to dxgkrnl without an adapter reset */
+    struct agxw_g17_recovery Boot;
+    struct agxw_g17_job_recovery Job;
+} AGXW_G17R_RECOVERY_RECORD;
 
 static VOID AgxwG17rV27CopyXray(const struct agxw_g17_boot *Boot, uint8_t *Dst, size_t Cap)
 {
@@ -3040,6 +3072,21 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
             }
         }
     }
+    if (St->Boot != NULL &&
+        (St->Boot->recovery.pending | St->Boot->recovery.halts | St->Boot->recovery.failed) != 0u)
+    {
+        AGXW_G17R_RECOVERY_RECORD record;
+        RtlZeroMemory(&record, sizeof(record));
+        record.Magic = AGXW_G17R_RECOVERY_MAGIC;
+        record.Bytes = (ULONG)sizeof(record);
+        record.Recoveries = (ULONG)InterlockedCompareExchange(&St->G15Recoveries, 0, 0);
+        record.ContextFaults = (ULONG)InterlockedCompareExchange(&St->G15ContextFaults, 0, 0);
+        record.Boot = St->Boot->recovery;
+        if (St->SharedJob != NULL)
+            record.Job = St->SharedJob->recovery;
+        RtlInitUnicodeString(&name, L"AgxwG17Recovery");
+        (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, &record, (ULONG)sizeof(record));
+    }
     if (St->Boot != NULL && St->Boot->config.is_g15c && St->SharedJob != NULL)
     {
         UCHAR kvBuf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
@@ -3891,6 +3938,7 @@ static VOID AgxwG17rParkSharedJobLocked(AGXW_G17R_STATE *St, ULONG FromSlot);
 static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
                                           USHORT Ddi, ULONG ContextId, BOOLEAN *Lost);
 static BOOLEAN AgxwG17rPowerLostLocked(AGXW_G17R_STATE *St);
+static VOID AgxwG17rPollLocked(AGXW_G17R_STATE *St);
 
 /* Microseconds since `Start` on the performance counter. The interrupt-time
  * clock moves in timer ticks (boot 102's hand-offs read 16856 and 0 us). */
@@ -6629,7 +6677,7 @@ static BOOLEAN AgxwG17rRecoverG15FaultLocked(AGXW_G17R_STATE *St, ULONG Slot, AG
     struct agxw_g17_job *job = Vm != NULL ? Vm->Job : NULL;
     struct agxw_vm_g17_fence *f;
 
-    if (St == NULL || !AgxwG17rIsV27Recoverable(St->Boot))
+    if (St == NULL || !AgxwG17rCanRecover(St->Boot))
         return FALSE;
     if (!St->Boot->running || St->Boot->faulted || job == NULL)
     {
@@ -7916,6 +7964,8 @@ completed:
 
                 KeStallExecutionProcessor(5u);
                 svc = agxw_g17_job_service(Vm->Job, &inlineTag);
+                if (svc == AGXW_G17_JOB_ERR_HALTED)
+                    break; /* still in flight: the next service pass recovers it */
                 if (svc < 0)
                 {
                     Vm->InflightSlots[Vm->InflightHead].PrimaryWrites = NULL;
@@ -9628,7 +9678,7 @@ VOID AgxwG17RenderSetDisplayOff(PAGXW_ADAPTER Adapter, BOOLEAN DisplayOff)
                     {
                         if (st->Boot->current_effort != 0u)
                             (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
-                        (VOID)agxw_g17_boot_poll(st->Boot);
+                        AgxwG17rPollLocked(st);
                     }
                     AgxwCompletionPausePollForSuspend(Adapter);
                 }
@@ -9652,7 +9702,7 @@ VOID AgxwG17RenderSetDisplayOff(PAGXW_ADAPTER Adapter, BOOLEAN DisplayOff)
                 {
                     if (st->Boot->current_effort != 0u)
                         (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
-                    (VOID)agxw_g17_boot_poll(st->Boot);
+                    AgxwG17rPollLocked(st);
                 }
                 if (idle)
                     AgxwCompletionPausePollForSuspend(Adapter);
@@ -9671,7 +9721,7 @@ VOID AgxwG17RenderSetDisplayOff(PAGXW_ADAPTER Adapter, BOOLEAN DisplayOff)
             ExAcquirePushLockExclusive(&Adapter->DeviceLock);
             (VOID)InterlockedExchange64(&st->LastIdlePoll, (LONG64)KeQueryInterruptTime());
             if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted)
-                (VOID)agxw_g17_boot_poll(st->Boot);
+                AgxwG17rPollLocked(st);
             ExReleasePushLockExclusive(&Adapter->DeviceLock);
             KeLeaveCriticalRegion();
         }
@@ -9713,7 +9763,7 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter, BOOLEAN PowerOffGpu)
             {
                 if (st->Boot->current_effort != 0u)
                     (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
-                (VOID)agxw_g17_boot_poll(st->Boot);
+                AgxwG17rPollLocked(st);
             }
             (VOID)InterlockedExchange(&st->PowerSuspended, 1);
             (VOID)AgxwG17rSocReleaseLocked(st);
@@ -9777,7 +9827,7 @@ NTSTATUS AgxwG17RenderResume(PAGXW_ADAPTER Adapter)
         st->Boot != NULL && st->Boot->running && !st->Boot->faulted)
     {
         (VOID)InterlockedExchange64(&st->LastIdlePoll, (LONG64)KeQueryInterruptTime());
-        (VOID)agxw_g17_boot_poll(st->Boot);
+        AgxwG17rPollLocked(st);
     }
     ExReleasePushLockExclusive(&Adapter->DeviceLock);
     KeLeaveCriticalRegion();
@@ -10105,7 +10155,8 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
         if (nextVm != NULL && nextVm->PendingCount != 0u)
             nextVm->PendingCount--;
         f = agxw_vm_g17_fence_find(&St->Fences, p->Fence, nextSlot);
-        if (nextVm != NULL && nextVm->JobBroken && AgxwG17rIsV27Recoverable(St->Boot))
+        if (nextVm != NULL && nextVm->JobBroken &&
+            (AgxwG17rIsV27Recoverable(St->Boot) || nextVm->Recovered))
         {
             AgxwPrimaryWritesCancelLocked(St->Adapter, &primaryWrites);
             AgxwPrimaryWritesCancelLocked(St->Adapter, &prepPrimary);
@@ -10748,7 +10799,7 @@ static VOID AgxwG17rStallLocked(AGXW_G17R_STATE *St)
 }
 
 /* DeviceLock held. A TDR with G17 work outstanding (AgxwG17RenderTimeout set
- * TimeoutPending): there is no G17 recovery. Stop both firmware CPUs, keep
+ * TimeoutPending). Without a recovery: stop both firmware CPUs, keep
  * everything, report nothing further. Every path that services a slot calls
  * this first (FAILURE-MODES-g17-compute.md N6 F110: the poll, and
  * DestroyDevice's wait), so nothing retires or is published between the
@@ -10771,7 +10822,7 @@ static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St)
                  ((ULONGLONG)St->Stall.fence << 32);
     AgxwG17rRecord(St, AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT, STATUS_IO_TIMEOUT,
                    whereSnap, detailSnap);
-    if (AgxwG17rIsV27Recoverable(St->Boot) && St->Boot->running && !St->Boot->faulted)
+    if (AgxwG17rCanRecover(St->Boot) && St->Boot->running && !St->Boot->faulted)
     {
         ULONG fSlot = St->InflightSlot != 0u ? St->InflightSlot : St->ActiveSlot;
         AGXW_G17R_VM *fVm =
@@ -10788,6 +10839,14 @@ static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St)
     return TRUE;
 }
 
+/* DeviceLock held, nothing in flight. The job knows where each queue goes on. */
+static int AgxwG17rRecoverIdleLocked(AGXW_G17R_STATE *St)
+{
+    if (agxw_g17_boot_recoverable(St->Boot) && St->SharedJob != NULL && St->SharedJob->published)
+        return AgxwG17rV27JobRecover(St->SharedJob);
+    return AgxwG17rV27BootRecover(St->Boot);
+}
+
 /* DeviceLock held, nothing in flight: take what the firmware said. FALSE: it
  * recovered, or the session is lost; nothing more to do in this pass. */
 static BOOLEAN AgxwG17rIdlePollLocked(AGXW_G17R_STATE *St, ULONGLONG Now)
@@ -10798,7 +10857,7 @@ static BOOLEAN AgxwG17rIdlePollLocked(AGXW_G17R_STATE *St, ULONGLONG Now)
     St->IdlePolls++;
     if (result == 0)
         return TRUE;
-    if (AgxwG17rIsV27Recoverable(St->Boot) && AgxwG17rV27BootRecover(St->Boot) == 0)
+    if (AgxwG17rCanRecover(St->Boot) && AgxwG17rRecoverIdleLocked(St) == 0)
     {
         (VOID)InterlockedIncrement(&St->G15Recoveries);
         (VOID)InterlockedExchange(&St->JournalDirty, 1);
@@ -10806,12 +10865,29 @@ static BOOLEAN AgxwG17rIdlePollLocked(AGXW_G17R_STATE *St, ULONGLONG Now)
         return FALSE;
     }
     /* A recovery report or a crash with nothing in flight. */
-    agxw_g17_boot_fault(St->Boot, result, 0x49444c45u /* 'IDLE' */);
+    if (!St->Boot->faulted) /* a failed recovery stopped it already */
+        agxw_g17_boot_fault(St->Boot, result, 0x49444c45u /* 'IDLE' */);
     AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_JOB_FAULTED, result, 0,
                    ((ULONGLONG)0x49444c45u << 32) | St->IdlePolls);
     AgxwG17rDropOutstanding(St);
     AgxwG17rLose(St, NULL, result);
     return FALSE;
+}
+
+/* DeviceLock held. A poll outside the service path (display and power changes).
+ * A halted GPU is reset here when nothing runs; otherwise the service path,
+ * which sees the halt again, ends the work it belongs to. */
+static VOID AgxwG17rPollLocked(AGXW_G17R_STATE *St)
+{
+    (VOID)agxw_g17_boot_poll(St->Boot);
+    if (!agxw_g17_boot_recovery_pending(St->Boot) || St->InflightSlot != 0u)
+        return;
+    for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
+    {
+        if (St->Vm[v].Inflight)
+            return;
+    }
+    (VOID)AgxwG17rIdlePollLocked(St, KeQueryInterruptTime());
 }
 
 /* DeviceLock held. */
@@ -11321,7 +11397,9 @@ _Use_decl_annotations_
  */
 static BOOLEAN AgxwG17rTryRecoverTimeoutLocked(AGXW_G17R_STATE *St)
 {
-    if (St == NULL || !AgxwG17rIsV27Recoverable(St->Boot) || !St->Boot->running ||
+    ULONGLONG since;
+
+    if (St == NULL || !AgxwG17rCanRecover(St->Boot) || !St->Boot->running ||
         St->Boot->faulted || InterlockedCompareExchange(&St->Lost, 0, 0) != 0)
         return FALSE;
 
@@ -11361,9 +11439,15 @@ static BOOLEAN AgxwG17rTryRecoverTimeoutLocked(AGXW_G17R_STATE *St)
     if (slot == 0u || slot >= AGXW_G17R_SLOTS || St->Vm[slot].Job == NULL)
         return FALSE;
     AGXW_G17R_VM *vm = &St->Vm[slot];
+    since = KeQueryInterruptTime();
     for (ULONG ms = 0u; ms < 6500u; ms++)
     {
         uint64_t tag = 0u;
+        /* Firmware that halts a GPU without progress does so long before
+         * TdrDelay: what is not halted by now gets only the time to finish. */
+        if (!AgxwG17rIsV27Recoverable(St->Boot) &&
+            KeQueryInterruptTime() - since >= AGXW_G17R_TDR_FINISH_100NS)
+            break;
         int r = AgxwG17rV27JobService(vm->Job, &tag);
         if (r == AGXW_G17_JOB_SERVICE_RETIRED)
         {

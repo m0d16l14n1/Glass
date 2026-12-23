@@ -111,6 +111,15 @@ struct test_env
     /* The allocators' submitted counts as they stood at the newest doorbell. */
     uint64_t pool_at_doorbell;
     uint32_t pb_at_doorbell;
+    /* The firmware's own GPU recovery (agxw_g17_job_recover). */
+    int recoverable;
+    int halted;
+    int recover_status;    /* what the handshake returns once a halt is answered */
+    int recover_stuck;     /* the queues do not follow their targets */
+    uint32_t recover_again; /* resets that end in another halt */
+    int recover_keep_list; /* the scheduler lists still name an ended job */
+    uint32_t recoveries;
+    uint32_t doorbells_at_recovery;
 };
 
 static uint8_t *env_alloc(struct test_env *e, uint64_t bytes, uint64_t *pa_out)
@@ -285,7 +294,65 @@ int agxw_g17_boot_poll(struct agxw_g17_boot *b)
             b->signalled[0] |= (UINT64_C(1) << 10) | (UINT64_C(1) << 11);
             g_active_env->pending_poll_frag_signals = 0u;
         }
+        if (g_active_env->halted)
+            return AGXW_G17_BOOT_ERR_REPORT;
     }
+    return 0;
+}
+
+int agxw_g17_boot_recoverable(const struct agxw_g17_boot *b)
+{
+    return b != NULL && !b->faulted && g_active_env != NULL && g_active_env->recoverable;
+}
+
+int agxw_g17_boot_recovery_pending(const struct agxw_g17_boot *b)
+{
+    return b != NULL && g_active_env != NULL && g_active_env->halted;
+}
+
+/* The firmware's side: with the host's targets published it resets the GPU and
+ * leaves every queue at its target, its kicks consumed. */
+int agxw_g17_boot_recover(struct agxw_g17_boot *b, void (*on_halted)(void *ctx), void *ctx)
+{
+    static const uint32_t ptr_at[2] = {0x4000u, 0xc000u};
+    struct test_env *e = g_active_env;
+    if (b == NULL || e == NULL || !e->recoverable || !e->halted)
+        return AGXW_G17_BOOT_ERR_BUSY;
+    e->recoveries++;
+    e->doorbells_at_recovery = e->doorbells;
+    on_halted(ctx);
+    if (e->recover_status != 0)
+        return e->recover_status;
+    if (e->recover_again != 0u)
+    {
+        e->recover_again--;
+        return 0;
+    }
+    e->halted = 0;
+    if (e->recover_stuck)
+        return 0;
+    if (e->job.graphics_ready)
+    {
+        for (uint32_t s = 0; s < 2u; s++)
+        {
+            const uint32_t target = rd32(e->job.queues.cpu, ptr_at[s] + 0x50u);
+            wr32(e->job.queues.cpu, ptr_at[s] + 0x00u, target);
+            wr32(e->job.queues.cpu, ptr_at[s] + 0x30u, target);
+        }
+        wr64(e->job.job_list.cpu, 0u, e->recover_keep_list ? TEST_JOB_HIGH + 0x8100u : 0u);
+        wr64(e->job.job_list.cpu, 8u, e->recover_keep_list ? TEST_JOB_HIGH + 0x8100u : TEST_JOB_LIST);
+    }
+    if (e->job.compute_installed)
+    {
+        uint8_t *g = e->job.compute_graph.cpu;
+        const uint32_t target = rd32(g, AGXW_G17_COMPUTE_POINTERS + 0x50u);
+        wr32(g, AGXW_G17_COMPUTE_POINTERS + 0x00u, target);
+        wr32(g, AGXW_G17_COMPUTE_POINTERS + 0x30u, target);
+        wr64(e->job.compute_list.cpu, 0u, e->recover_keep_list ? UINT64_C(0xdeadbeef) : 0u);
+        wr64(e->job.compute_list.cpu, 8u, AGXW_G17_COMPUTE_LIST);
+    }
+    wr32(e->priv_cluster, TEST_OUTER_STATE + 0u * TEST_OUTER_SPACING, e->job.outer_head);
+    wr32(e->priv_cluster, TEST_OUTER_STATE + 1u * TEST_OUTER_SPACING, e->job.outer_head);
     return 0;
 }
 
@@ -1801,6 +1868,318 @@ static void test_compute_first_submission_counts(void)
     g_active_env = NULL;
 }
 
+/* ---- The firmware halted the GPU (agxw_g17_job_recover) ---- */
+
+#define RECOVER_CDM_VA UINT64_C(0x1000108000)
+
+struct recover_case
+{
+    struct test_env *e;
+    uint8_t render[AGXW_G17_UAPI_RENDER_SIZE];
+    uint8_t compute[AGXW_G17_UAPI_COMPUTE_SIZE];
+    uint32_t draw;     /* newest generation of each queue */
+    uint32_t dispatch;
+    uint64_t tag;
+};
+
+static int recover_submit_draw(struct recover_case *c)
+{
+    const int r = agxw_g17_job_submit(&c->e->job, c->draw == 0u ? NULL : c->render,
+                                      c->draw == 0u ? 0u : sizeof(c->render),
+                                      0x1000u + c->draw + 1u, NULL);
+    if (r == 0)
+        c->draw++;
+    return r;
+}
+
+static int recover_submit_dispatch(struct recover_case *c)
+{
+    const int r = agxw_g17_job_submit_compute_ex(&c->e->job, c->compute, sizeof(c->compute), NULL,
+                                                 0x2000u + c->dispatch + 1u);
+    if (r == 0)
+        c->dispatch++;
+    return r;
+}
+
+/* A running job object: one draw retired and, if asked, one dispatch. */
+static int recover_begin(struct recover_case *c, int with_compute)
+{
+    static const struct ntasi_agx_uat_prot rw = {1, 2, 1, 0, 2, 0, 1};
+    struct ntasi_agx_uat_path_snapshot journal[1];
+    struct agxw_g17_job_vm vm;
+    struct agxw_g17_job_ops jops;
+    struct test_env *e;
+    uint8_t *cdm_page;
+    uint64_t cdm_pa = 0u;
+
+    memset(c, 0, sizeof(*c));
+    c->e = e = (struct test_env *)calloc(1u, sizeof(*e));
+    if (e == NULL || setup_env(e) != 0)
+        return -1;
+    e->recoverable = 1;
+    if ((cdm_page = env_alloc(e, TEST_PAGE, &cdm_pa)) == NULL)
+        return -1;
+    write_valid_cdm_stream(cdm_page);
+    if (agxw_kernel_uat_map_pages(&e->user_vm, RECOVER_CDM_VA, &cdm_pa, 1u, &rw, journal, 1u) != 0)
+        return -1;
+    memset(&vm, 0, sizeof(vm));
+    vm.mapper = &e->user_vm;
+    vm.context = TEST_CTX;
+    vm.ttb0 = rd64(e->ttbs, (size_t)TEST_CTX * 16u);
+    vm.ttb1 = rd64(e->ttbs, (size_t)TEST_CTX * 16u + 8u);
+    memset(&jops, 0, sizeof(jops));
+    jops.context = e;
+    jops.allocate = job_allocate;
+    jops.read_physical = test_read_physical;
+    build_render_cmd(c->render, 256u, 256u, 1u, 1u, UINT64_C(0x1000100000));
+    build_compute_cmd(c->compute, AGXW_G17_COMPUTE_VISIBLE_COMPLETION, RECOVER_CDM_VA, 48u);
+    if (agxw_g17_job_open(&e->job, &e->boot, &jops, e->gfx_data, &vm, c->render,
+                          sizeof(c->render)) != 0 ||
+        recover_submit_draw(c) != 0)
+        return -1;
+    fw_complete_gen(e, 1u, 1, 1000u, 1100u, 1200u, 1300u);
+    if (agxw_g17_job_service(&e->job, &c->tag) != AGXW_G17_JOB_SERVICE_RETIRED)
+        return -1;
+    if (!with_compute)
+        return 0;
+    if (recover_submit_dispatch(c) != 0)
+        return -1;
+    fw_ack_compute_install(e);
+    if (agxw_g17_job_service(&e->job, &c->tag) != AGXW_G17_JOB_SERVICE_PENDING)
+        return -1;
+    fw_complete_compute_gen(e, 1u, 1, 2000u, 2100u);
+    return agxw_g17_job_service(&e->job, &c->tag) == AGXW_G17_JOB_SERVICE_RETIRED ? 0 : -1;
+}
+
+static void recover_end(struct recover_case *c)
+{
+    if (c->e != NULL)
+    {
+        env_free_all(c->e);
+        free(c->e);
+    }
+    g_active_env = NULL;
+}
+
+/* The next draw (and dispatch) after a reset runs and retires like any other. */
+static int recover_usable(struct recover_case *c, int with_compute)
+{
+    struct test_env *e = c->e;
+    if (recover_submit_draw(c) != 0)
+        return 0;
+    fw_complete_gen(e, c->draw, 1, 5000u, 5100u, 5200u, 5300u);
+    if (agxw_g17_job_service(&e->job, &c->tag) != AGXW_G17_JOB_SERVICE_RETIRED ||
+        c->tag != 0x1000u + c->draw || !agxw_g17_job_retirement_proven(&e->job))
+        return 0;
+    if (!with_compute)
+        return 1;
+    if (recover_submit_dispatch(c) != 0)
+        return 0;
+    fw_complete_compute_gen(e, c->dispatch, 1, 6000u, 6100u);
+    return agxw_g17_job_service(&e->job, &c->tag) == AGXW_G17_JOB_SERVICE_RETIRED &&
+           c->tag == 0x2000u + c->dispatch && agxw_g17_job_retirement_proven(&e->job);
+}
+
+/* Draws in flight: the finished head retires as usual, the rest ends with the reset. */
+static void test_recover_draws(uint32_t depth, uint32_t finished, int keep_list)
+{
+    static const uint32_t config_at[2] = {0xa800u, 0x12800u};
+    struct recover_case c;
+    struct test_env *e;
+    check(recover_begin(&c, 0) == 0, "recover draws: job object running");
+    e = c.e;
+    if (e == NULL)
+        return;
+    for (uint32_t i = 0; i < depth; i++)
+        check(recover_submit_draw(&c) == 0, "recover draws: draw submitted");
+    check(agxw_g17_job_recover(&e->job) == AGXW_G17_JOB_ERR_BUSY && e->recoveries == 0u &&
+              e->job.inflight_count == depth && !e->job.faulted &&
+              e->job.recovery.attempts == 0u,
+          "recover draws: a GPU that was not halted is left alone");
+    for (uint32_t i = 0; i < finished; i++)
+        fw_complete_gen(e, 2u + i, 0, 1000u, 1100u, 1200u, 1300u);
+    if (finished < depth)
+        e->boot.signalled[0] = 0u;
+    e->halted = 1;
+    e->recover_keep_list = keep_list;
+    for (uint32_t i = 0; i < finished; i++)
+    {
+        e->boot.signalled[0] |= (UINT64_C(1) << 10) | (UINT64_C(1) << 11);
+        check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_SERVICE_RETIRED &&
+                  c.tag == 0x1002u + i,
+              "recover draws: a draw that finished before the halt retires");
+    }
+    check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_ERR_HALTED && !e->job.faulted &&
+              !e->boot.faulted && e->job.inflight_count == depth - finished,
+          "recover draws: service reports the halt and keeps the queue");
+    check(agxw_g17_job_recover(&e->job) == 0 && e->recoveries == 1u &&
+              e->job.inflight_count == 0u && !e->job.faulted && !e->boot.faulted,
+          "recover draws: reset, nothing in flight");
+    check(e->job.recovery.completed == 1u && e->job.recovery.ended_draws == depth - finished &&
+              e->job.recovery.ended_computes == 0u &&
+              (e->job.recovery.list[0] != 0u) == (keep_list != 0) &&
+              rd64(e->job.job_list.cpu, 0u) == 0u && rd64(e->job.job_list.cpu, 8u) == TEST_JOB_LIST,
+          "recover draws: what ended is recorded and the scheduler list is empty");
+    for (uint32_t s = 0; s < 2u; s++)
+        check(rd32(e->job.queues.cpu, config_at[s] + 0x100u + 0x52u) == 1u,
+              "recover draws: the next kick updates the scheduler");
+    for (uint32_t g = 2u + finished; g <= 1u + depth; g++)
+        check(agxw_g17_job_generation_retired_proven(&e->job, g),
+              "recover draws: every ended draw is retired");
+    check(agxw_g17_job_retirement_proven(&e->job) && recover_usable(&c, 0),
+          "recover draws: the next draw runs");
+    recover_end(&c);
+}
+
+/* Draws and dispatches in flight together, and the same again. */
+static void test_recover_mixed(void)
+{
+    struct recover_case c;
+    struct test_env *e;
+    check(recover_begin(&c, 1) == 0, "recover mixed: job object running");
+    e = c.e;
+    if (e == NULL)
+        return;
+    for (uint32_t round = 1u; round <= 3u; round++)
+    {
+        const uint32_t draws = e->job.recovery.ended_draws;
+        const uint32_t computes = e->job.recovery.ended_computes;
+        check(recover_submit_dispatch(&c) == 0 && recover_submit_dispatch(&c) == 0,
+              "recover mixed: dispatches submitted");
+        /* Round 2: dispatches alone, behind a draw that retired as usual. */
+        if (round != 2u)
+            check(recover_submit_draw(&c) == 0, "recover mixed: draw behind them submitted");
+        e->halted = 1;
+        e->recover_keep_list = round == 3u;
+        check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_ERR_HALTED,
+              "recover mixed: service reports the halt");
+        check(agxw_g17_job_recover(&e->job) == 0 && e->job.recovery.completed == round &&
+                  e->job.recovery.ended_computes == computes + 2u &&
+                  e->job.recovery.ended_draws == draws + (round != 2u) &&
+                  e->job.inflight_count == 0u,
+              "recover mixed: reset, all of them ended");
+        check(rd32(e->job.compute_graph.cpu, AGXW_G17_COMPUTE_CONFIG + 0x100u + 0x52u) == 1u &&
+                  rd64(e->job.compute_list.cpu, 0u) == 0u,
+              "recover mixed: the compute queue is ready for its next kick");
+        check(agxw_g17_job_retirement_proven(&e->job) &&
+                  agxw_g17_job_compute_generation_retired_proven(&e->job, c.dispatch) &&
+                  recover_usable(&c, 1),
+              "recover mixed: the next draw and dispatch run");
+    }
+    recover_end(&c);
+}
+
+/* A halt found with nothing in flight is answered before the next command. */
+static void test_recover_idle(void)
+{
+    struct recover_case c;
+    struct test_env *e;
+    check(recover_begin(&c, 1) == 0, "recover idle: job object running");
+    e = c.e;
+    if (e == NULL)
+        return;
+    e->halted = 1;
+    check(recover_usable(&c, 1) && e->recoveries == 1u && e->job.recovery.completed == 1u,
+          "recover idle: the next draw resets the GPU first");
+    e->halted = 1;
+    check(recover_submit_dispatch(&c) == 0 && e->recoveries == 2u,
+          "recover idle: the next dispatch resets the GPU first");
+    fw_complete_compute_gen(e, c.dispatch, 1, 1u, 2u);
+    check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_SERVICE_RETIRED,
+          "recover idle: and runs");
+    recover_end(&c);
+}
+
+/* What the reset cannot fix ends the job object, once, like any other fault. */
+static void test_recover_failures(void)
+{
+    for (uint32_t kind = 0u; kind < 4u; kind++)
+    {
+        struct recover_case c;
+        struct test_env *e;
+        int r;
+        check(recover_begin(&c, kind == 3u) == 0, "recover failures: job object running");
+        e = c.e;
+        if (e == NULL)
+            return;
+        check(recover_submit_draw(&c) == 0, "recover failures: draw submitted");
+        e->boot.signalled[0] = 0u;
+        e->halted = 1;
+        if (kind == 0u)
+            e->recover_status = AGXW_G17_BOOT_ERR_TIMEOUT;
+        else if (kind == 1u)
+            e->recover_stuck = 1;
+        else if (kind == 2u)
+            e->recoverable = 0;
+        else
+            e->job.inflight[e->job.inflight_head].phase = AGXW_G17_JOB_PHASE_TA;
+        r = agxw_g17_job_recover(&e->job);
+        if (kind == 0u)
+            check(r == AGXW_G17_JOB_ERR_FIRMWARE, "recover failures: the handshake timed out");
+        else if (kind == 1u)
+            check(r == AGXW_G17_JOB_ERR_FIRMWARE && e->recoveries == 1u,
+                  "recover failures: a queue is not at its target");
+        else if (kind == 2u)
+            check(r == AGXW_G17_JOB_ERR_BUSY && e->recoveries == 0u,
+                  "recover failures: no recovery on this firmware");
+        else
+            check(r == AGXW_G17_JOB_ERR_STATE && e->recoveries == 0u,
+                  "recover failures: a half kicked draw is not recoverable");
+        check(e->job.inflight_count == 1u && e->job.recovery.completed == 0u,
+              "recover failures: the queue is kept for the caller");
+        agxw_g17_job_fail_stop(&e->job, r);
+        check(e->job.faulted && e->boot.faulted, "recover failures: fail-stop faults the job object");
+        check(recover_submit_draw(&c) != 0, "recover failures: nothing is accepted afterwards");
+        recover_end(&c);
+    }
+}
+
+/* Halted again before the queues stood at their targets: answered once more, not forever. */
+static void test_recover_again(void)
+{
+    for (uint32_t again = 1u; again <= 2u; again++)
+    {
+        struct recover_case c;
+        struct test_env *e;
+        int r;
+        check(recover_begin(&c, 0) == 0, "recover again: job object running");
+        e = c.e;
+        if (e == NULL)
+            return;
+        check(recover_submit_draw(&c) == 0, "recover again: draw submitted");
+        e->boot.signalled[0] = 0u;
+        e->halted = 1;
+        e->recover_again = again;
+        r = agxw_g17_job_recover(&e->job);
+        check(e->recoveries == 2u && e->job.recovery.repeats == 1u,
+              "recover again: the second halt is answered, a third is not");
+        if (again == 1u)
+            check(r == 0 && e->job.inflight_count == 0u && recover_usable(&c, 0),
+                  "recover again: the next draw runs");
+        else
+            check(r == AGXW_G17_JOB_ERR_FIRMWARE && e->job.recovery.failed == 1u,
+                  "recover again: a GPU that keeps halting is given up");
+        recover_end(&c);
+    }
+}
+
+/* The first dispatch installs queue 12: a halt there has no target to go on from. */
+static void test_recover_compute_install(void)
+{
+    struct recover_case c;
+    struct test_env *e;
+    check(recover_begin(&c, 0) == 0, "recover install: job object running");
+    e = c.e;
+    if (e == NULL)
+        return;
+    check(recover_submit_dispatch(&c) == 0, "recover install: first dispatch submitted");
+    e->halted = 1;
+    check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_ERR_FIRMWARE && e->job.faulted &&
+              e->recoveries == 0u,
+          "recover install: a halt during the install stays fatal");
+    recover_end(&c);
+}
+
 int main(void)
 {
     test_memory_plan();
@@ -1811,6 +2190,14 @@ int main(void)
     test_compute_matrix_descriptor_and_sksm();
     test_compute_pipeline_depth8_and_wrap();
     test_compute_first_submission_counts();
+    for (uint32_t depth = 1u; depth <= 8u; depth++)
+        for (uint32_t finished = 0u; finished < depth; finished += 3u)
+            test_recover_draws(depth, finished, (depth & 1u) != 0u);
+    test_recover_mixed();
+    test_recover_idle();
+    test_recover_failures();
+    test_recover_again();
+    test_recover_compute_install();
     test_layered_render_and_zls();
     if (g_failures != 0)
     {

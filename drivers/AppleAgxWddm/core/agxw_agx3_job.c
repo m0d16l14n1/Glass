@@ -272,6 +272,9 @@ static int pb_blocks_valid(uint32_t count)
 #define FIRST_WAIT_US 200000000u
 #define NEXT_WAIT_US 10000000u
 #define POLL_US 1000u
+/* After a GPU reset the firmware moves the queues to their targets at once; the
+ * bound only keeps a caller inside a GPU timeout from waiting on a dead one. */
+#define RECOVERY_SETTLE_US 200000u
 /* Item 65: a generation that times out before its TA retired (split). */
 #define SPLIT_TAG UINT64_C(0x5354)
 /* completion.rs MAX_GRAPHICS_GENERATION. */
@@ -3067,6 +3070,13 @@ static int generation_retired_pipelined_c(const struct agxw_g17_graphics_complet
            (c->signalled[0] & 0xc00u) == 0xc00u;
 }
 
+/* Ended by a GPU reset (agxw_g17_job_recover): retired once its queues stand
+ * behind it. The firmware never writes the scheduler words of a finished job. */
+static int reset_ended(uint32_t first, uint32_t last, uint32_t generation)
+{
+    return generation != 0u && first != 0u && generation >= first && generation <= last;
+}
+
 static int retired(struct agxw_g17_job *j, uint32_t previous)
 {
     const uint32_t head = agxw_g17_graphics_pointer_head(previous);
@@ -3077,6 +3087,8 @@ static int retired(struct agxw_g17_job *j, uint32_t previous)
     if (!j->graphics_ready)
         return previous == 0u && j->common_ready && same3(outer, j->outer_head);
     read_inner(j, inner);
+    if (reset_ended(j->recovery.graphics_first, j->recovery.graphics_last, previous))
+        return same3(outer, j->outer_head) && inner_are(inner, heads) && installed_fast(j);
     completion_at(j, previous, &c);
     return same3(outer, j->outer_head) && inner_are(inner, heads) &&
            agxw_g17_graphics_pair_complete_at(&c, JOB_LIST, previous * 0x100u) && installed_fast(j);
@@ -3725,6 +3737,18 @@ int agxw_g17_job_read_compute_timestamps(const struct agxw_g17_job *j, uint32_t 
                                                  end_out);
 }
 
+/* A halt found with nothing in flight: reset the GPU before the next command. */
+static int recover_idle(struct agxw_g17_job *j)
+{
+    int status;
+    if (j->faulted || j->inflight_count != 0u || !agxw_g17_boot_recovery_pending(j->boot))
+        return 0;
+    status = agxw_g17_job_recover(j);
+    if (status != 0)
+        agxw_g17_job_fail_stop(j, status);
+    return status;
+}
+
 int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t command_bytes,
                            const struct agxw_g17_render_resource_plan *render_plan, uint64_t tag,
                            const struct agxw_g17_job_expect *expect)
@@ -3755,6 +3779,8 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
         return agxw_g16x_job_submit(j, command, command_bytes, tag, expect);
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    if ((status = recover_idle(j)) != 0)
+        return status;
     barriers_valid = j->barriers_valid;
     vdm_barrier = j->vdm_barrier;
     j->barriers_valid = 0u;
@@ -4871,6 +4897,8 @@ int agxw_g17_job_submit_compute_ex(struct agxw_g17_job *j, const void *payload, 
         return agxw_g16x_job_submit_compute(j, payload, bytes, tag);
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    if ((status = recover_idle(j)) != 0)
+        return status;
     pipelined = j->inflight_count > 0u;
     {
         const int reuse = j->compute_prepared_valid && j->compute_prepared_payload == payload &&
@@ -5016,6 +5044,13 @@ static int owner_retired(struct agxw_g17_job *j)
         return 0;
     compute_objects(j, &o);
     compute_registration(j, &reg);
+    if (reset_ended(j->recovery.compute_first, j->recovery.compute_last, j->compute_generation))
+    {
+        uint32_t counters[3];
+        agxw_g17_compute_counters(o.graph, counters);
+        return same3(counters, agxw_g17_compute_pointer_head(j->compute_generation)) &&
+               agxw_g17_compute_installed(o.graph, &reg);
+    }
     slot = compute_pipeline_slot(j, j->compute_generation);
     return agxw_g17_compute_installed(o.graph, &reg) &&
            agxw_g17_compute_complete_slot(&o, j->boot->signalled, j->compute_generation, slot, 0,
@@ -5038,6 +5073,16 @@ static int compute_expired_at(const struct agxw_g17_job *j, uint64_t since, uint
  * and installed() (F98), then the dispatch is published; the dispatch
  * retires on the outer consumers and complete(g) (F99), or per-slot when
  * pipelined behind newer in-flight compute generations. */
+/* A service call's poll. A halt the firmware can recover from is no failure:
+ * `*halted`, and the caller first retires what finished before it. */
+static int service_poll(struct agxw_g17_job *j, int *halted)
+{
+    const int status = agxw_g17_boot_poll(j->boot);
+    *halted = status == AGXW_G17_BOOT_ERR_REPORT && !j->boot->faulted &&
+              agxw_g17_boot_recovery_pending(j->boot);
+    return *halted ? 0 : status;
+}
+
 static int service_compute(struct agxw_g17_job *j, uint64_t *tag)
 {
     struct agxw_g17_job_inflight_entry *e = &j->inflight[j->inflight_head];
@@ -5048,14 +5093,17 @@ static int service_compute(struct agxw_g17_job *j, uint64_t *tag)
     struct agxw_g17_compute_registration reg;
     struct agxw_g17_compute_objects objects;
     uint32_t outer[3], counters[3];
-    int status, done = 0;
+    int status, halted, done = 0;
 
     if (e->polls != UINT32_MAX)
         e->polls++;
     j->inflight_polls++;
     j->compute_polls++;
-    if ((status = agxw_g17_boot_poll(j->boot)) != 0)
+    if ((status = service_poll(j, &halted)) != 0)
         return compute_failed(j, fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status));
+    if (halted && install) /* queue 12 is not registered yet: no target to restart it at */
+        return compute_failed(j, fail(j, AGXW_G17_JOB_ERR_FIRMWARE,
+                                      (uint64_t)(int64_t)AGXW_G17_BOOT_ERR_REPORT));
     read_outer(j, outer);
     compute_registration(j, &reg);
     compute_objects(j, &objects);
@@ -5089,6 +5137,8 @@ static int service_compute(struct agxw_g17_job *j, uint64_t *tag)
             return AGXW_G17_JOB_SERVICE_RETIRED;
         }
     }
+    if (halted)
+        return AGXW_G17_JOB_ERR_HALTED;
     if (compute_expired_at(j, e->since, e->polls,
                            install ? AGXW_G17_JOB_COMPUTE_INSTALL_MS
                                    : AGXW_G17_JOB_COMPUTE_DISPATCH_MS))
@@ -5125,7 +5175,7 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
     struct agxw_g17_job_inflight_entry *e;
     struct agxw_g17_job_generation *g;
     uint32_t generation;
-    int status;
+    int status, halted;
 
     if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
         return agxw_g15_job_service(j, tag);
@@ -5156,10 +5206,12 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
     g->polls = e->polls;
     if (generation == 1u)
         j->trace.draw_polls = e->polls;
-    if ((status = agxw_g17_boot_poll(j->boot)) != 0)
+    if ((status = service_poll(j, &halted)) != 0)
         return inflight_failed(j, fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status));
     if (e->phase == AGXW_G17_JOB_PHASE_TA)
     {
+        if (halted) /* no fragment record for a GPU that stands still */
+            return AGXW_G17_JOB_ERR_HALTED;
         /* Item 72: the fragment record once the TA retired, then the settle.
          * When split_promote_us is configured and TA is still running past the
          * threshold (with outer consumers caught up), publish queue 11 early
@@ -5193,8 +5245,10 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
         }
         if (!promote && j->boot->ops.stall_us)
             j->boot->ops.stall_us(j->boot->ops.context, split_delay(j));
-        if ((status = agxw_g17_boot_poll(j->boot)) != 0)
+        if ((status = service_poll(j, &halted)) != 0)
             return inflight_failed(j, fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status));
+        if (halted)
+            return AGXW_G17_JOB_ERR_HALTED;
         put32(j->queues.cpu, pointers_at[1] + 0x40u, head);
         if ((status = publish_record_range(j, j->outer_head, head, 1, 1)) != 0)
             return inflight_failed(j, status);
@@ -5222,14 +5276,14 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
             /* Item 73: only a complete pair retires its tag. */
             if (!same3(outer, j->outer_head) || !inner_are(inner, heads) ||
                 !agxw_g17_graphics_pair_complete_at(&c, JOB_LIST, generation * 0x100u))
-                return inflight_pending(j, generation);
+                return halted ? AGXW_G17_JOB_ERR_HALTED : inflight_pending(j, generation);
         }
         else
         {
             /* Wave 5 (Option 2A): retire the oldest pipelined slot once its
              * scheduler unlinks and both hardware stamps reach generation * 0x100. */
             if (!generation_retired_pipelined_c(&c, generation))
-                return inflight_pending(j, generation);
+                return halted ? AGXW_G17_JOB_ERR_HALTED : inflight_pending(j, generation);
         }
     }
     {
@@ -5253,6 +5307,209 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
             enter(j, AGXW_G17_JOB_STAGE_DONE);
     }
     return AGXW_G17_JOB_SERVICE_RETIRED;
+}
+
+/* ---- A GPU reset by the firmware (drm_aurora fw.rs) ---------------------------------------- */
+
+/* While the GPU is halted: every queue restarts behind what the host published. */
+static void recovery_targets(void *ctx)
+{
+    struct agxw_g17_job *j = ctx;
+    struct agxw_g17_job_recovery *r = &j->recovery;
+    if (j->graphics_ready && j->queues.cpu != NULL)
+    {
+        for (uint32_t s = 0; s < 2u; s++)
+        {
+            r->targets[s] = get32(j->queues.cpu, pointers_at[s] + 0x40u);
+            put32(j->queues.cpu, pointers_at[s] + AGXW_G17_POINTER_RECOVERY_TARGET, r->targets[s]);
+        }
+    }
+    if (j->compute_installed && j->compute_graph.cpu != NULL)
+    {
+        agxw_g17_compute_counters(j->compute_graph.cpu, r->compute);
+        r->targets[2] = r->compute[2];
+        agxw_g17_compute_recovery_target(j->compute_graph.cpu);
+    }
+}
+
+/* Every queue stands at its target and the kicks published before are consumed. */
+static int recovery_settled(struct agxw_g17_job *j)
+{
+    struct agxw_g17_job_recovery *r = &j->recovery;
+    int settled;
+    read_outer(j, r->outer);
+    settled = same3(r->outer, j->outer_head);
+    if (j->graphics_ready)
+    {
+        read_inner(j, &r->inner[0][0]);
+        for (uint32_t s = 0; s < 2u; s++)
+            settled = settled && same3(r->inner[s], r->targets[s]);
+    }
+    if (j->compute_installed)
+    {
+        agxw_g17_compute_counters(j->compute_graph.cpu, r->compute);
+        settled = settled && same3(r->compute, r->targets[2]);
+    }
+    barrier(j);
+    return settled;
+}
+
+static int recovery_settle(struct agxw_g17_job *j)
+{
+    const uint64_t since = now(j);
+    int status = 0;
+    for (uint64_t calls = 1;; calls++)
+    {
+        if ((status = agxw_g17_boot_poll(j->boot)) != 0)
+            break;
+        if (recovery_settled(j))
+            break;
+        if (job_wait_expired(j, since, RECOVERY_SETTLE_US, calls) != 0)
+        {
+            status = AGXW_G17_BOOT_ERR_TIMEOUT;
+            break;
+        }
+        j->boot->ops.sleep_us(j->boot->ops.context, POLL_US);
+    }
+    j->recovery.settle_us = (uint32_t)job_wait_elapsed_us(j, since);
+    return status;
+}
+
+/* The scheduler's list, empty: its head is 0 and its tail names the head. */
+static void recovery_empty_list(uint8_t *list, uint64_t address, uint64_t *found)
+{
+    *found = get64(list, 0);
+    if (*found != 0u)
+    {
+        put64(list, 0, 0u);
+        put64(list, 8, address);
+    }
+}
+
+int agxw_g17_job_recover(struct agxw_g17_job *j)
+{
+    struct agxw_g17_job_recovery *r;
+    struct agxw_g17_compute_objects objects;
+    struct agxw_g17_compute_registration reg;
+    uint32_t draws = 0u, computes = 0u;
+    int status;
+
+    if (j == NULL || j->boot == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    if (!agxw_g17_boot_recoverable(j->boot) || !j->published || j->faulted)
+        return AGXW_G17_JOB_ERR_BUSY;
+    r = &j->recovery;
+    if (inflight_has_blocking_phase(j))
+    {
+        /* A queue that is half published (install) or half kicked (split). */
+        if (!agxw_g17_boot_recovery_pending(j->boot))
+            return AGXW_G17_JOB_ERR_BUSY;
+        r->refused++;
+        return r->last_status = AGXW_G17_JOB_ERR_STATE;
+    }
+    if (j->doorbell_pending)
+    {
+        /* The deferred kicks: consumed after the reset, behind the targets. */
+        j->defer_doorbell = 0u;
+        j->doorbell_pending = 0u;
+        if ((status = doorbell(j)) != 0)
+        {
+            r->failed++;
+            return r->last_status = status;
+        }
+    }
+    status = agxw_g17_boot_recover(j->boot, recovery_targets, j);
+    if (status == AGXW_G17_BOOT_ERR_BUSY)
+        return AGXW_G17_JOB_ERR_BUSY;
+    r->attempts++;
+    if (status == 0)
+        status = recovery_settle(j);
+    if (status == AGXW_G17_BOOT_ERR_REPORT && agxw_g17_boot_recovery_pending(j->boot))
+    {
+        /* Halted again on the way to the targets: once more, then give up. */
+        r->repeats++;
+        if ((status = agxw_g17_boot_recover(j->boot, recovery_targets, j)) == 0)
+            status = recovery_settle(j);
+    }
+    if (status != 0)
+    {
+        r->failed++;
+        return r->last_status = fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status);
+    }
+
+    r->list[0] = r->list[1] = 0u;
+    if (j->graphics_ready)
+    {
+        recovery_empty_list(j->job_list.cpu, JOB_LIST, &r->list[0]);
+        for (uint32_t s = 0; s < 2u; s++)
+            put32(j->queues.cpu, config_at[s] + 0x100u + AGXW_G17_CHANNEL_UPDATE_SCHEDULER, 1u);
+    }
+    if (j->compute_installed)
+    {
+        recovery_empty_list(j->compute_list.cpu, AGXW_G17_COMPUTE_LIST, &r->list[1]);
+        agxw_g17_compute_recovery_rearm(j->compute_graph.cpu);
+    }
+
+    /* Everything in flight ends here. Its stamps get the value a finished job
+     * leaves: a later command may wait for them. */
+    for (uint32_t i = 0; i < j->inflight_count; i++)
+    {
+        const struct agxw_g17_job_inflight_entry *e =
+            &j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)];
+        const uint32_t stamp = e->generation * 0x100u;
+        if (e->phase == AGXW_G17_JOB_PHASE_COMPUTE)
+        {
+            const uint32_t slot = compute_pipeline_slot(j, e->generation);
+            put32(j->compute_signals.cpu, agxw_g17_compute_slot_signals_offset(slot) + 0x40u, stamp);
+            if (computes++ == 0u)
+                r->compute_first = e->generation;
+            r->compute_last = j->compute_generation = e->generation;
+        }
+        else
+        {
+            const uint32_t slot = pipeline_slot(j, e->generation);
+            for (uint32_t s = 0; s < 2u; s++)
+                put32(j->signals.cpu, slot_stamp_a_off(slot, s), stamp);
+            end_generation(j, &j->generations[generation_slot(e->generation)],
+                           AGXW_G17_JOB_ERR_HALTED);
+            if (draws++ == 0u)
+                r->graphics_first = e->generation;
+            r->graphics_last = j->generation = e->generation;
+        }
+    }
+    barrier(j);
+    r->ended_draws += draws;
+    r->ended_computes += computes;
+    if (draws != 0u)
+        j->succeeded = 1;
+    inflight_clear(j);
+
+    j->compute_reg_valid = 0;
+    if (j->compute_installed)
+    {
+        compute_objects(j, &objects);
+        compute_registration(j, &reg);
+        if (agxw_g17_compute_installed(objects.graph, &reg))
+        {
+            j->compute_reg_cached = reg;
+            j->compute_reg_valid = 1;
+        }
+    }
+    if ((j->graphics_ready && !installed(j)) || !owner_retired(j))
+    {
+        r->failed++;
+        return r->last_status = fail(j, AGXW_G17_JOB_ERR_STATE, pack(r->outer, &r->inner[0][0]));
+    }
+    r->completed++;
+    return r->last_status = 0;
+}
+
+void agxw_g17_job_fail_stop(struct agxw_g17_job *j, int status)
+{
+    if (j == NULL || j->boot == NULL || j->faulted)
+        return;
+    j->compute_reg_valid = 0;
+    (void)inflight_failed(j, fail(j, status, (uint64_t)(int64_t)j->boot->recovery.last_error));
 }
 
 int agxw_g17_job_ta_split_ready_at(const struct agxw_g17_job *j, uint32_t expected_outer_head)
@@ -5791,6 +6048,8 @@ int agxw_g17_job_generation_retired_proven(struct agxw_g17_job *j, uint32_t gene
         return 0;
     if (j->inflight_count == 0u)
         return owner_retired(j);
+    if (reset_ended(j->recovery.graphics_first, j->recovery.graphics_last, generation))
+        return installed_fast(j);
     completion_at(j, generation, &c);
     return generation_retired_pipelined_c(&c, generation) && installed_fast(j);
 }
@@ -5819,6 +6078,8 @@ int agxw_g17_job_compute_generation_retired_proven(struct agxw_g17_job *j, uint3
         return owner_retired(j);
     compute_objects(j, &o);
     compute_registration(j, &reg);
+    if (reset_ended(j->recovery.compute_first, j->recovery.compute_last, generation))
+        return agxw_g17_compute_installed(o.graph, &reg);
     slot = compute_pipeline_slot(j, generation);
     return agxw_g17_compute_installed(o.graph, &reg) &&
            agxw_g17_compute_complete_slot(&o, j->boot->signalled, generation, slot, 1, &done) ==

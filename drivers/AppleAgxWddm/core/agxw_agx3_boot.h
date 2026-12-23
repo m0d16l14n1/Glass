@@ -583,6 +583,28 @@ struct agxw_g17_report_log {
     struct agxw_g17_report_entry channel1[AGXW_G17_REPORT_LOG_CHANNEL1];
 };
 
+/* What the firmware's in-place GPU recovery did (agxw_g17_boot_recover). */
+struct agxw_g17_recovery {
+    uint32_t pending;     /* a halt was reported and not answered yet */
+    uint32_t answering;   /* agxw_g17_boot_recover is at it */
+    uint32_t report_owed; /* the last halt was answered before its report came */
+    uint32_t halts;       /* halts answered */
+    uint32_t completed;
+    uint32_t failed;
+    int32_t last_error;
+    /* The firmware's record of the last halt. */
+    uint32_t reason;      /* 0: a queue made no progress in time */
+    uint32_t slots_walked;
+    uint32_t slot_word;
+    uint64_t detail;
+    uint64_t slot_mask;
+    uint64_t generation;
+    uint32_t phase_first; /* the phase word the last recovery found */
+    uint32_t phase_last;  /* and the last one it read */
+    uint32_t halt_us;
+    uint32_t reset_us;
+};
+
 struct agxw_g17_boot {
     struct agxw_g17_boot_ops ops;
     struct agxw_g17_boot_config config;
@@ -660,6 +682,7 @@ struct agxw_g17_boot {
     /* Firmware profile chosen by the admit from the DATA sizes:
      * AGXW_G17_PROFILE_25G76 or AGXW_G17_PROFILE_26B123. */
     uint32_t profile;
+    struct agxw_g17_recovery recovery;
 };
 
 /* GPU registers read after a failure, once both CPUs are stopped (items
@@ -803,6 +826,17 @@ int agxw_g17_boot_m5_host_port_advance(struct agxw_g17_boot *boot, uint8_t qid);
 /* One bounded polling step: service both mailboxes, drain report rings
  * (accumulating `signalled`), fail on a recovery report or crash. */
 int agxw_g17_boot_poll(struct agxw_g17_boot *boot);
+/* The firmware halts the GPU itself when a queue makes no progress. On the
+ * profiles where that can be answered agxw_g17_boot_poll returns
+ * AGXW_G17_BOOT_ERR_REPORT, without failing the boot, until
+ * agxw_g17_boot_recover (PASSIVE_LEVEL, about a second at most) answered it:
+ *   0         the GPU is reset, every queue goes on after its recovery target
+ *   ERR_BUSY  nothing is halted (or this profile has no recovery): untouched
+ *   other     the handshake did not finish: the caller faults the boot
+ * `on_halted` runs while the GPU stands still; it publishes the targets. */
+int agxw_g17_boot_recoverable(const struct agxw_g17_boot *boot);
+int agxw_g17_boot_recovery_pending(const struct agxw_g17_boot *boot);
+int agxw_g17_boot_recover(struct agxw_g17_boot *boot, void (*on_halted)(void *ctx), void *ctx);
 /* Non-zero if any GFX/GFX1 report or trace ring still has consumer != producer
  * (e.g., after drain_reports hit REPORT_LIMIT = 128). */
 int agxw_g17_boot_reports_pending(struct agxw_g17_boot *boot);
