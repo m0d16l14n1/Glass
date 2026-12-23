@@ -36,6 +36,8 @@
 #define TEST_CTX 5u
 /* Submitted counts of the job's allocators: shader pool and parameter buffer. */
 #define TEST_POOL_SUBMITTED 0x20000u
+#define TEST_POOL_COMPLETED 0x1c054u
+#define TEST_POOL_DONE 0x1234u /* what the firmware counted before a reset; one more after it */
 #define TEST_PB_SUBMITTED 0x14000u
 
 static int g_checks = 0;
@@ -320,7 +322,9 @@ int agxw_g17_boot_recover(struct agxw_g17_boot *b, void (*on_halted)(void *ctx),
         return AGXW_G17_BOOT_ERR_BUSY;
     e->recoveries++;
     e->doorbells_at_recovery = e->doorbells;
+    wr64(e->job.graph.cpu, TEST_POOL_COMPLETED, TEST_POOL_DONE);
     on_halted(ctx);
+    wr64(e->job.graph.cpu, TEST_POOL_COMPLETED, TEST_POOL_DONE + 1u);
     if (e->recover_status != 0)
         return e->recover_status;
     if (e->recover_again != 0u)
@@ -1961,6 +1965,31 @@ static void recover_end(struct recover_case *c)
     g_active_env = NULL;
 }
 
+/* Which queue configuration the draw's two kicks name. The shared record never asks
+ * for a registration; the one of the first draw after a reset does, and names the
+ * draw before it as the point the queue stands at. */
+static int recover_config(const struct recover_case *c, uint32_t generation, int rearmed)
+{
+    static const uint32_t config_at[2] = {0xa800u, 0x12800u};
+    static const uint32_t items_at[2] = {0x8000u, 0x10000u};
+    const uint8_t *q = c->e->job.queues.cpu;
+    for (uint32_t s = 0; s < 2u; s++)
+    {
+        const uint32_t absolute = 1u + (generation - 1u) * 3u + 1u;
+        const size_t item = items_at[s] + (size_t)(absolute % AGXW_G17_GRAPHICS_POINTER_COUNT) * 8u;
+        const size_t steady = config_at[s] + 0x100u, rearm = config_at[s] + 0x600u;
+        if (rd32(q, steady + 0x52u) != 0u || rd32(q, steady + 0x62u) != 1u)
+            return 0;
+        if (rd64(q, item) != UINT64_C(0xfffffc20c0000000) + (rearmed ? rearm : steady))
+            return 0;
+        if (rearmed && (rd32(q, rearm + 0x26u) != 1u || rd32(q, rearm + 0x52u) != 1u ||
+                        rd32(q, rearm + 0x62u) != 1u ||
+                        rd64(q, rearm + 0x2au) != ((UINT64_C(1) << 40) | (generation - 1u))))
+            return 0;
+    }
+    return 1;
+}
+
 /* The next draw (and dispatch) after a reset runs and retires like any other. */
 static int recover_usable(struct recover_case *c, int with_compute)
 {
@@ -1983,7 +2012,6 @@ static int recover_usable(struct recover_case *c, int with_compute)
 /* Draws in flight: the finished head retires as usual, the rest ends with the reset. */
 static void test_recover_draws(uint32_t depth, uint32_t finished, int keep_list)
 {
-    static const uint32_t config_at[2] = {0xa800u, 0x12800u};
     struct recover_case c;
     struct test_env *e;
     check(recover_begin(&c, 0) == 0, "recover draws: job object running");
@@ -2020,14 +2048,45 @@ static void test_recover_draws(uint32_t depth, uint32_t finished, int keep_list)
               (e->job.recovery.list[0] != 0u) == (keep_list != 0) &&
               rd64(e->job.job_list.cpu, 0u) == 0u && rd64(e->job.job_list.cpu, 8u) == TEST_JOB_LIST,
           "recover draws: what ended is recorded and the scheduler list is empty");
-    for (uint32_t s = 0; s < 2u; s++)
-        check(rd32(e->job.queues.cpu, config_at[s] + 0x100u + 0x52u) == 1u,
-              "recover draws: the next kick updates the scheduler");
+    check(e->job.recovery.pool_submitted == 2u * (1u + depth) &&
+              e->job.recovery.pool_completed[0] == TEST_POOL_DONE &&
+              e->job.recovery.pool_completed[1] == TEST_POOL_DONE + 1u,
+          "recover draws: the shader pool's counts are recorded");
     for (uint32_t g = 2u + finished; g <= 1u + depth; g++)
         check(agxw_g17_job_generation_retired_proven(&e->job, g),
               "recover draws: every ended draw is retired");
     check(agxw_g17_job_retirement_proven(&e->job) && recover_usable(&c, 0),
           "recover draws: the next draw runs");
+    check(recover_config(&c, c.draw, 1), "recover draws: and registers its queues again");
+    check(recover_usable(&c, 0) && recover_config(&c, c.draw, 0),
+          "recover draws: only that one does");
+    recover_end(&c);
+}
+
+/* Two draws behind a reset, and a second reset before the first of them is done. */
+static void test_recover_rearm(void)
+{
+    struct recover_case c;
+    struct test_env *e;
+    check(recover_begin(&c, 0) == 0, "recover rearm: job object running");
+    e = c.e;
+    if (e == NULL)
+        return;
+    for (uint32_t round = 1u; round <= 3u; round++)
+    {
+        check(recover_submit_draw(&c) == 0 && recover_submit_draw(&c) == 0 &&
+                  recover_config(&c, c.draw - 1u, round != 1u) && recover_config(&c, c.draw, 0),
+              "recover rearm: the first of two draws registers the queues");
+        e->boot.signalled[0] = 0u;
+        e->halted = 1;
+        check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_ERR_HALTED &&
+                  agxw_g17_job_recover(&e->job) == 0 && e->job.recovery.completed == round &&
+                  e->job.inflight_count == 0u,
+              "recover rearm: both ended by a reset");
+    }
+    check(recover_usable(&c, 0) && recover_config(&c, c.draw, 1) && recover_usable(&c, 0) &&
+              recover_config(&c, c.draw, 0),
+          "recover rearm: the next draws run");
     recover_end(&c);
 }
 
@@ -2193,6 +2252,7 @@ int main(void)
     for (uint32_t depth = 1u; depth <= 8u; depth++)
         for (uint32_t finished = 0u; finished < depth; finished += 3u)
             test_recover_draws(depth, finished, (depth & 1u) != 0u);
+    test_recover_rearm();
     test_recover_mixed();
     test_recover_idle();
     test_recover_failures();

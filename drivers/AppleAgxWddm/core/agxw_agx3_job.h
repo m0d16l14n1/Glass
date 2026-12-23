@@ -591,6 +591,8 @@ struct agxw_g17_job_recovery {
     uint32_t inner[2][3];    /* after the reset */
     uint32_t compute[3];     /* after the reset */
     uint64_t list[2];        /* the job lists' first word after the reset */
+    uint64_t pool_submitted; /* shader pool stages counted at the halt */
+    uint64_t pool_completed[2]; /* finished ones, at the halt and after the reset */
 };
 
 struct agxw_g17_job {
@@ -771,6 +773,7 @@ struct agxw_g17_job {
     uint64_t early_tiling_no_barrier;
     uint64_t early_tiling_slot_barrier;
     struct agxw_g17_job_recovery recovery;
+    uint32_t graphics_rearm; /* a reset ended the last draws: the next one registers its queues again */
 };
 
 enum agxw_g17_job_phase {

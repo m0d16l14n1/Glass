@@ -2279,11 +2279,13 @@ int agxw_g17_boot_recover(struct agxw_g17_boot *b, void (*on_halted)(void *ctx),
     r->halts++;
     r->report_owed = r->pending == 0u;
     r->pending = 0u; /* a report from here on is a new halt */
-    r->slots_walked = ld32(p, RECOVERY_RECORD + 0x0u);
-    r->slot_word = ld32(p, RECOVERY_RECORD + 0x8u);
-    r->reason = ld32(p, RECOVERY_RECORD + 0xcu);
-    r->detail = ld64(p, RECOVERY_RECORD + 0x10u);
-    r->slot_mask = ld64(p, RECOVERY_RECORD + 0x18u);
+    r->last.slots_walked = ld32(p, RECOVERY_RECORD + 0x0u);
+    r->last.slot_word = ld32(p, RECOVERY_RECORD + 0x8u);
+    r->last.reason = ld32(p, RECOVERY_RECORD + 0xcu);
+    r->last.detail = ld64(p, RECOVERY_RECORD + 0x10u);
+    r->last.slot_mask = ld64(p, RECOVERY_RECORD + 0x18u);
+    if (r->halts == 1u)
+        r->first = r->last;
     r->generation = ld64(p, RECOVERY_GENERATION);
     if (on_halted != NULL)
         on_halted(ctx);

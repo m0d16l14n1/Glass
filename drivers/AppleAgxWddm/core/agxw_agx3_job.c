@@ -68,6 +68,7 @@ _Static_assert(KERNEL_START == AGXW_J813_DRIVER_START && KERNEL_END == AGXW_J813
 #define PM_BLOCKS 0x18000u
 #define USC 0x1c000u
 #define USC_INNER 0x20000u
+#define USC_COMPLETED 0x54u /* in the owner at USC: the firmware's count of finished stages */
 #define USC_STATISTICS 0x24000u
 #define SCENES 0x30000u
 #define SCENE_ZERO (SCENES + 80u * 0x80u)
@@ -83,6 +84,8 @@ _Static_assert(KERNEL_START == AGXW_J813_DRIVER_START && KERNEL_END == AGXW_J813
 #define SCENE_STRIDE 0x80u
 #define TIMESTAMP_STRIDE 0x20u
 #define KICK_STRIDE 0x40u
+/* Behind the kick slots: the configuration of the first kick after a reset. */
+#define CONFIG_REARM (0x200u + AGXW_G17_JOB_MAX_INFLIGHT * KICK_STRIDE)
 #define SUBMITTED 0u
 #define STAMPS_A 0x4000u
 #define STAMPS_B 0x8000u
@@ -120,10 +123,10 @@ _Static_assert((AGXW_G17_JOB_MAX_INFLIGHT + 1u) * 0x40u <= 0x4000u,
                "metrics and scene user offsets must fit in one 16 KiB page");
 _Static_assert(TIMESTAMPS + AGXW_G17_JOB_MAX_INFLIGHT * TIMESTAMP_STRIDE <= JOB_BYTES,
                "timestamp slots must fit in TIMESTAMPS page");
-_Static_assert(0xa800u + 0x200u + AGXW_G17_JOB_MAX_INFLIGHT * KICK_STRIDE <= 0xc000u,
-               "TA kick slots must fit before Frag pointers");
-_Static_assert(0x12800u + 0x200u + AGXW_G17_JOB_MAX_INFLIGHT * KICK_STRIDE <= CONTROL,
-               "Frag kick slots must fit before CONTROL");
+_Static_assert(0xa800u + CONFIG_REARM + AGXW_G17_CHANNEL_CONFIG_BYTES <= 0xc000u,
+               "TA kick slots and re-arm record must fit before Frag pointers");
+_Static_assert(0x12800u + CONFIG_REARM + AGXW_G17_CHANNEL_CONFIG_BYTES <= CONTROL,
+               "Frag kick slots and re-arm record must fit before CONTROL");
 _Static_assert(AGXW_G17_JOB_MAX_INFLIGHT * STAMP_SLOT_STRIDE <= (STAMPS_B - STAMPS_A),
                "per-slot STAMPS_A entries must fit before STAMPS_B");
 _Static_assert(STAMPS_B + AGXW_G17_JOB_MAX_INFLIGHT * STAMP_SLOT_STRIDE <= SIGNALS_BYTES,
@@ -3094,6 +3097,12 @@ static int retired(struct agxw_g17_job *j, uint32_t previous)
            agxw_g17_graphics_pair_complete_at(&c, JOB_LIST, previous * 0x100u) && installed_fast(j);
 }
 
+/* What a queue's completion word holds once the generation's kick is done. */
+static uint64_t completion_value(uint32_t generation)
+{
+    return generation == 0u ? 0u : (UINT64_C(1) << 40) | generation;
+}
+
 /* Item 52: graphics_job.rs rebuild_retired_frame, generalized to pipeline slot k. */
 static void rebuild_frame(struct agxw_g17_job *j, uint32_t generation)
 {
@@ -3115,10 +3124,23 @@ static void rebuild_frame(struct agxw_g17_job *j, uint32_t generation)
     put64(d, TA + 0x7a0u, stamp);
     put64(d, TA + 0x7a8u, generation);
     put32(d, TA + 0x8b6u, stamp);
-    put64(d, TA + 0x8c6u, (UINT64_C(1) << 40) | generation);
+    put64(d, TA + 0x8c6u, completion_value(generation));
     put32(d, FRAGMENT + 0x2150u, stamp);
-    put64(d, FRAGMENT + 0x2160u, (UINT64_C(1) << 40) | generation);
+    put64(d, FRAGMENT + 0x2160u, completion_value(generation));
     /* Item 53: the previous stamps stay until firmware supersedes them. */
+}
+
+/* The first kick after a reset registers its queue with the scheduler again and
+ * states where the queue stands: it waits for the kick before it, which the reset
+ * ended. Every other kick uses the steady record (drm_aurora needs_reconfig). */
+static void encode_rearm(struct agxw_g17_job *j, uint32_t stage, uint32_t generation)
+{
+    uint8_t *steady = j->queues.cpu + config_at[stage] + 0x100u;
+    uint8_t *rearm = j->queues.cpu + config_at[stage] + CONFIG_REARM;
+    memcpy(rearm, steady, AGXW_G17_CHANNEL_CONFIG_BYTES);
+    put32(rearm, AGXW_G17_CHANNEL_UPDATE_SCHEDULER, 1u);
+    put32(rearm, AGXW_G17_CHANNEL_HAS_COMPLETION, 1u);
+    put64(rearm, AGXW_G17_CHANNEL_COMPLETION, completion_value(generation - 1u));
 }
 
 /* Item 54: graphics_queues.rs publish_next_draw, generalized to pipeline slot k. */
@@ -3147,8 +3169,10 @@ static int publish_next_draw(struct agxw_g17_job *j, uint32_t generation, int pi
             return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0x1c100000u | (s << 8) | (uint32_t)status);
         memcpy(q + kick_off, kick, sizeof(kick));
         addresses[0] = slot_desc_high(slot, s);
-        addresses[1] = QUEUE_HIGH + config_at[s] + 0x100u;
+        addresses[1] = QUEUE_HIGH + config_at[s] + (j->graphics_rearm ? CONFIG_REARM : 0x100u);
         addresses[2] = QUEUE_HIGH + kick_off;
+        if (j->graphics_rearm)
+            encode_rearm(j, s, generation);
         for (uint32_t i = 0; i < 3u; i++)
         {
             uint32_t absolute = 1u + (generation - 1u) * 3u + i;
@@ -3158,6 +3182,7 @@ static int publish_next_draw(struct agxw_g17_job *j, uint32_t generation, int pi
             put64(q, at, addresses[i]);
         }
     }
+    j->graphics_rearm = 0u;
     /* Item 70: a split draw moves queue 11's head only with its record. */
     for (uint32_t s = 0; s < (split_delay(j) ? 1u : 2u); s++)
         put32(q, pointers_at[s] + 0x40u, agxw_g17_graphics_pointer_head(generation));
@@ -5316,6 +5341,8 @@ static void recovery_targets(void *ctx)
 {
     struct agxw_g17_job *j = ctx;
     struct agxw_g17_job_recovery *r = &j->recovery;
+    r->pool_submitted = get64(j->graph.cpu, USC_INNER);
+    r->pool_completed[0] = get64(j->graph.cpu, USC + USC_COMPLETED);
     if (j->graphics_ready && j->queues.cpu != NULL)
     {
         for (uint32_t s = 0; s < 2u; s++)
@@ -5437,12 +5464,12 @@ int agxw_g17_job_recover(struct agxw_g17_job *j)
         return r->last_status = fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status);
     }
 
+    r->pool_completed[1] = get64(j->graph.cpu, USC + USC_COMPLETED);
     r->list[0] = r->list[1] = 0u;
     if (j->graphics_ready)
     {
         recovery_empty_list(j->job_list.cpu, JOB_LIST, &r->list[0]);
-        for (uint32_t s = 0; s < 2u; s++)
-            put32(j->queues.cpu, config_at[s] + 0x100u + AGXW_G17_CHANNEL_UPDATE_SCHEDULER, 1u);
+        j->graphics_rearm = 1u;
     }
     if (j->compute_installed)
     {

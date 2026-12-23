@@ -486,9 +486,11 @@ static void test_recovery(uint32_t profile)
         CHECK(h.callbacks == 1u && h.phase_at_callback == 1u && !h.go_ahead_before_callback);
         CHECK(rd32_le(h.priv, PHASE_AT) == 0u && !agxw_g17_boot_recovery_pending(b));
         CHECK(b->recovery.completed == 1u && b->recovery.halts == 1u && b->recovery.failed == 0u);
-        CHECK(b->recovery.slots_walked == 2u && b->recovery.slot_word == 5u &&
-              b->recovery.reason == 0u && b->recovery.detail == UINT64_C(0x1122334455667788) &&
-              b->recovery.slot_mask == 2u && b->recovery.generation == 7u);
+        CHECK(b->recovery.last.slots_walked == 2u && b->recovery.last.slot_word == 5u &&
+              b->recovery.last.reason == 0u &&
+              b->recovery.last.detail == UINT64_C(0x1122334455667788) &&
+              b->recovery.last.slot_mask == 2u && b->recovery.generation == 7u);
+        CHECK(memcmp(&b->recovery.first, &b->recovery.last, sizeof(b->recovery.first)) == 0);
         CHECK(agxw_g17_boot_poll(b) == AGXW_G17_BOOT_OK && !b->faulted);
         recovery_free(b, &h);
     }

@@ -14,6 +14,9 @@
 /* ---- channel.rs: tag-15 channel configuration record ---- */
 
 #define AGXW_G17_CHANNEL_CONFIG_BYTES 0x86u
+/* The configuration's gpu_state_update, set and value: the queue's completion word. */
+#define AGXW_G17_CHANNEL_HAS_COMPLETION 0x26u
+#define AGXW_G17_CHANNEL_COMPLETION 0x2au
 /* The configuration's update_scheduler word: 1 registers the scheduler again. */
 #define AGXW_G17_CHANNEL_UPDATE_SCHEDULER 0x52u
 

@@ -583,6 +583,16 @@ struct agxw_g17_report_log {
     struct agxw_g17_report_entry channel1[AGXW_G17_REPORT_LOG_CHANNEL1];
 };
 
+/* The firmware's record of a halt. */
+struct agxw_g17_recovery_halt {
+    uint32_t reason;       /* 0: a queue made no progress in time */
+    uint32_t slots_walked;
+    uint32_t slot_word;
+    uint32_t reserved;
+    uint64_t detail;
+    uint64_t slot_mask;
+};
+
 /* What the firmware's in-place GPU recovery did (agxw_g17_boot_recover). */
 struct agxw_g17_recovery {
     uint32_t pending;     /* a halt was reported and not answered yet */
@@ -592,12 +602,9 @@ struct agxw_g17_recovery {
     uint32_t completed;
     uint32_t failed;
     int32_t last_error;
-    /* The firmware's record of the last halt. */
-    uint32_t reason;      /* 0: a queue made no progress in time */
-    uint32_t slots_walked;
-    uint32_t slot_word;
-    uint64_t detail;
-    uint64_t slot_mask;
+    uint32_t reserved;
+    /* Halts can follow from the one before: the first one names the cause. */
+    struct agxw_g17_recovery_halt first, last;
     uint64_t generation;
     uint32_t phase_first; /* the phase word the last recovery found */
     uint32_t phase_last;  /* and the last one it read */
