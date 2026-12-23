@@ -918,6 +918,16 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     }
 
     RtlZeroMemory(adapter, sizeof(*adapter));
+    {
+        LARGE_INTEGER qpc = KeQueryPerformanceCounter(NULL);
+        uint64_t z = (uint64_t)qpc.QuadPart ^
+                     (uint64_t)KeQueryInterruptTime() ^
+                     ((uint64_t)(ULONG_PTR)adapter * UINT64_C(0x9e3779b97f4a7c15));
+        z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+        z ^= (z >> 31);
+        adapter->UserBltAuthSecret = z != 0u ? z : UINT64_C(0x544c4255a5a55a5a);
+    }
     adapter->MailboxWorkQueued = AGXW_MAILBOX_WORK_CLOSED;
     adapter->MailboxQuiescing = 1;
     status = AppleDisplayLibraryInitializeEmbedded(
@@ -4881,12 +4891,14 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
         BOOLEAN isHardShutdown =
             (ActionType == PowerActionShutdown ||
              ActionType == PowerActionShutdownReset);
-        BOOLEAN powerOffGpu =
+        BOOLEAN shouldPowerOffGpu =
             (ActionType == PowerActionHibernate ||
-             ActionType == PowerActionShutdownOff);
+             ActionType == PowerActionShutdownOff ||
+             ActionType == PowerActionSleep);
         if (DevicePowerState != PowerDeviceD0) {
             if (AgxwUsesAgx3Backend(adapter) && !isHardShutdown) {
-                NTSTATUS suspendStatus = AgxwG17RenderSuspend(adapter, powerOffGpu);
+                NTSTATUS suspendStatus =
+                    AgxwG17RenderSuspend(adapter, shouldPowerOffGpu);
                 if (!NT_SUCCESS(suspendStatus)) {
                     AgxwG17RenderStopThermal(adapter);
                     if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
