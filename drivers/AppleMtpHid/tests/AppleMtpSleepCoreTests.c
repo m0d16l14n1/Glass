@@ -165,7 +165,8 @@ step(unsigned ms)
     }
     if (s.State == AppleMtpSleepWaking)
         CHECK(w.wish == APPLE_MTP_AP_POWER_ON); /* asked for at once */
-    CHECK(s.State != AppleMtpSleepDown || next == AppleMtpSleepNextLazy); /* M15 */
+    CHECK(s.State != AppleMtpSleepDown || /* M15, M7 */
+          next == (in.OthersDown ? AppleMtpSleepNextLazy : AppleMtpSleepNextSlow));
     if (w.mtp == ANSWER || w.want == w.wish || !w.waiting)
         tick();
     if (w.host == ANSWER)

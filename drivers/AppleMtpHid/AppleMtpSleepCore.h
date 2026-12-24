@@ -40,7 +40,9 @@
  * M7.  Another role comes up while the MTP is down. Some do for a moment (the
  *      SMC's owner reads its sensors); turning back each time would undo every
  *      sleep. Up to APPLE_MTP_SLEEP_OTHERS_100NS is let pass. The gate is shut
- *      meanwhile, so nothing but time is lost.
+ *      meanwhile, so nothing but time is lost. Two short visits, each seen by
+ *      one late step, are not one long one: once a step sees a role up, the
+ *      next ones come on time until it is down again.
  * M8.  The SoC slept (the generation changed). A key may have ended it, and the
  *      MTP may hold its report until the host is awake: turn back at once, and
  *      M6 gives the key time to arrive.
@@ -65,7 +67,9 @@
  *      requests are refused busy (Linux: -EBUSY) and count as activity (M5).
  * M15. A timer keeps the CPUs waking while down, so no sleep can come. The step
  *      says when it wants to run next; while down that is only when a CPU runs
- *      anyway, and the 100 ms watchdog is stopped.
+ *      anyway (but M7: the gate is shut then), and the 100 ms watchdog is
+ *      stopped. Its record goes to the registry at the epoch's end only: a write
+ *      brings the disk up, whose role then stays up for seconds.
  * M16. A clock that goes back, or a step that comes late: times are compared as
  *      differences, so a late step acts late, and never early.
  * M17. Unproven on this hardware. One driver-key value (SocSleep) turns it on.

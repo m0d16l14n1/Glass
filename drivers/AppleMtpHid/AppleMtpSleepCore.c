@@ -246,6 +246,6 @@ AppleMtpSleepStep(
         }
         return GoDown(Sleep, Inputs, Ops, Context);
     default:
-        return AppleMtpSleepNextLazy;
+        return Sleep->OthersUp ? AppleMtpSleepNextSlow : AppleMtpSleepNextLazy; /* M7, M15 */
     }
 }

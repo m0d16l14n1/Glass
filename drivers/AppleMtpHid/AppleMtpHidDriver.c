@@ -1482,8 +1482,8 @@ AppleMtpSleepRunLocked(
             WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
     }
 
-    /* Not while down: the write would keep the disk and the gate busy. */
-    if (Context->Sleep.State == AppleMtpSleepAwake &&
+    /* M15: not before the epoch's end, the write would keep the disk and the gate busy. */
+    if (Context->Sleep.State == AppleMtpSleepAwake && !in.EpochActive &&
         (Context->Sleep.Idles != Context->SleepPublishedIdles ||
          Context->SleepHoldBusy != Context->SleepPublishedHoldBusy)) {
         Context->SleepPublishedIdles = Context->Sleep.Idles;
