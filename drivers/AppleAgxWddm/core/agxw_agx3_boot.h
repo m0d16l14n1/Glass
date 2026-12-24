@@ -1192,7 +1192,13 @@ enum agxw_g17_ddi_reason {
     /* SERVICE: the PMP answered the GPU handshake after a COLD_RESTART;
      * status = the call, where = its result, detail = microseconds since the
      * restart. */
-    AGXW_G17_REASON_COLD_PMP = 58
+    AGXW_G17_REASON_COLD_PMP = 58,
+    /* The first page of the shader code window. JOB_SUBMIT: a VM that ran with
+     * it is about to run without it; where = its slot, detail = the walk's last
+     * level << 32 | fence. BUILD_PAGING: a change took the page or a table on
+     * the way to it; status = the walked change's kind, where = the table's
+     * level, detail = the process id. */
+    AGXW_G17_REASON_WINDOW_BASE = 59
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {

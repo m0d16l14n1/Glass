@@ -192,6 +192,7 @@ typedef struct _AGXW_G17R_VM {
     BOOLEAN Recovered;  /* G15C same-boot recovery proved GPU idle & retracted TTBAT */
     BOOLEAN Inflight;
     BOOLEAN Retained;   /* a destroyed device's job (slot >= AGXW_VM_CONTEXT_COUNT) */
+    BOOLEAN WindowBaseSeen; /* ran with the shader code window's first page mapped */
     BOOLEAN Redirected; /* TTBAT names the empty root: VidMm's root may be freed */
     /* A11: this device took a retained job over at CreateDevice (with its
      * TTBAT slot); the job is rebound to this VM at the first submit. */
@@ -1141,6 +1142,7 @@ static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG 
               Reason == AGXW_G17_REASON_BINDING ||
               Reason == AGXW_G17_REASON_SINGLE_PAGE ||
               Reason == AGXW_G17_REASON_TIB ||
+              Reason == AGXW_G17_REASON_WINDOW_BASE ||
               Reason == AGXW_G17_REASON_PRESENT_PACKET));
         if (!routine_ok)
         {
@@ -4031,6 +4033,50 @@ static BOOLEAN AgxwG17rKeepsRoot(const AGXW_G17R_STATE *St)
     return !AgxwG17rIsV27Recoverable(St->Boot) && agxw_g17_boot_recoverable(St->Boot);
 }
 
+/* DeviceLock held: the entries at Va under Root, level by level. UINT64_MAX is a
+ * table without a CPU address, an entry without VALID ends the walk. Returns the
+ * level it ended at, 3 when the page is mapped. */
+static ULONG AgxwG17rWalkLocked(AGXW_G17R_STATE *St, uint64_t Root, uint64_t Va, uint64_t Walk[3])
+{
+    const ULONG index[3] = {(ULONG)(Va >> 36), (ULONG)(Va >> 25) & 2047u, (ULONG)(Va >> 14) & 2047u};
+    uint64_t table = Root;
+
+    for (ULONG level = 0u; level < 3u; level++)
+    {
+        const uint64_t cpu = AgxwG17rResolveTableCpuLocked(St, table);
+        if (cpu == 0u)
+        {
+            Walk[level] = UINT64_MAX; /* no such table: not an empty entry */
+            return level;
+        }
+        Walk[level] = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)cpu +
+                                                   (SIZE_T)index[level] * sizeof(uint64_t));
+        if ((Walk[level] & NTASI_AGX_UAT_PTE_VALID) == 0u)
+            return level;
+        table = Walk[level] & NTASI_AGX_UAT_OFFSET_MASK;
+    }
+    return 3u;
+}
+
+/* DeviceLock held, right before a command goes to the firmware. Every shader
+ * stage reads the first page of the code window, which all devices of a process
+ * share: a command that runs without it halts the GPU for everybody. Diagnosis
+ * only, once for each time the page goes away. */
+static VOID AgxwG17rNoteWindowBaseLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UINT Fence, ULONG Where)
+{
+    uint64_t walk[3] = {0u, 0u, 0u};
+    ULONG level;
+
+    if (St->SharedContext == 0u || AgxwG17rProfileVaLimit(St) <= AGXW_42BIT_USC_EXEC_BASE)
+        return;
+    level = AgxwG17rWalkLocked(St, Vm->Root, AGXW_42BIT_USC_EXEC_BASE, walk);
+    if (level < 3u && Vm->WindowBaseSeen)
+        AgxwG17rRecord(St, AGXW_G17_DDI_JOB_SUBMIT, AGXW_G17_REASON_WINDOW_BASE,
+                       walk[level] == UINT64_MAX ? STATUS_NOT_FOUND : STATUS_SUCCESS, Where,
+                       ((ULONGLONG)level << 32) | Fence);
+    Vm->WindowBaseSeen = level == 3u;
+}
+
 /* DeviceLock held, after a recovery: whose address space the halts belong to and
  * what it holds at the fault address (AgxwG17RecoveryLog, diagnosis only). */
 static VOID AgxwG17rDescribeRecoveryLocked(AGXW_G17R_STATE *St)
@@ -4042,9 +4088,6 @@ static VOID AgxwG17rDescribeRecoveryLocked(AGXW_G17R_STATE *St)
     {
         struct agxw_g17_recovery_event *e = &log->events[i];
         const uint64_t va = (e->fault_address << 6) & ((UINT64_C(1) << 42) - 1u);
-        const ULONG index[3] = {(ULONG)(va >> 36), (ULONG)(va >> 25) & 2047u,
-                                (ULONG)(va >> 14) & 2047u};
-        uint64_t table = root;
 
         if (e->ordinal == 0u || e->root != 0u)
             continue;
@@ -4058,20 +4101,7 @@ static VOID AgxwG17rDescribeRecoveryLocked(AGXW_G17R_STATE *St)
         }
         if (e->fault_info == 0u || ((e->fault_info >> 17) & 0x3fu) != St->SharedContext)
             continue;
-        for (ULONG level = 0u; level < 3u; level++)
-        {
-            const uint64_t cpu = AgxwG17rResolveTableCpuLocked(St, table);
-            if (cpu == 0u)
-            {
-                e->walk[level] = UINT64_MAX; /* no such table: not an empty entry */
-                break;
-            }
-            e->walk[level] = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)cpu +
-                                                          (SIZE_T)index[level] * sizeof(uint64_t));
-            if ((e->walk[level] & NTASI_AGX_UAT_PTE_VALID) == 0u)
-                break;
-            table = e->walk[level] & NTASI_AGX_UAT_OFFSET_MASK;
-        }
+        (VOID)AgxwG17rWalkLocked(St, root, va, e->walk);
     }
 }
 
@@ -7911,6 +7941,7 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     {
         agxw_g17_job_set_barriers(Vm->Job, Header->vdm_barrier, Header->cdm_barrier);
     }
+    AgxwG17rNoteWindowBaseLocked(St, Vm, Fence, where);
     result = compute ? agxw_g17_job_submit_compute_ex(Vm->Job, Payload, Bytes,
                                                       ComputeResourcePlan, Fence)
                      : agxw_g17_job_submit_ex(Vm->Job, Payload, Bytes, RenderResourcePlan,
