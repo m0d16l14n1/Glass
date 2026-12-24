@@ -42,9 +42,9 @@
  *     PASSIVE_LEVEL by the PEP.
  * 20. Hibernation. The image keeps every driver's kept generation, and the PEP's Down, Sent and
  *     EpochActive, while Aura starts again from nothing. Aura's word carries a tag of its boot, so
- *     a kept generation from before the image never equals one after it: cold. The PEP's stale
- *     Sent or EpochActive only hold op 4 back (Aura has no epoch, refuses op 4 anyway) until the
- *     display comes on and the epoch ends; the next epoch starts clean (4).
+ *     a kept generation from before the image never equals one after it: cold. The image may also
+ *     hold an epoch, if the display went off after the PEP ended the last one for the hibernation.
+ *     Aura has none then and nothing would send LOOK (26), so the PEP ends it as it resumes.
  * 21. A driver and a PEP built for different gates (version 1 had no SmcBuffer, version 2 no
  *     MtpApPower). A member binds
  *     only a gate of its own version and at least its size; otherwise it has no gate (9) and the
@@ -69,7 +69,8 @@
  * 26. A driver rests on LOOK and none comes: its key or lid is never seen. It may rest only while
  *     AppleSocSleepGateLooks says so:
  *       - a PEP from before LOOK: its Size is smaller, so the driver keeps its timer;
- *       - no epoch, or an Aura without the SoC sleep: nothing bounds an idle wait there;
+ *       - no epoch, or an Aura that does not answer op 6: nothing bounds an idle wait there. One
+ *         that answers it bounds the wait whether or not this boot may sleep the SoC;
  *       - the epoch ends while the driver rests: the PEP sends one LOOK after EpochActive is clear,
  *         and the driver looks at AppleSocSleepGateLooks again before every wait.
  *     A LOOK comes only when some CPU goes through idle. In standby one always does; if none did,

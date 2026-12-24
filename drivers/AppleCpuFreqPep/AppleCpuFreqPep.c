@@ -2165,6 +2165,12 @@ PowerStateCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
         (VOID)AuraSleepCtl(HV_AURASLP_RESUME);
     else if (gStandbyWakeSupported)
         (VOID)AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
+    /* Gate failure mode 20. The new boot's generation first: the image slept, the SoC did not. */
+    if (gSocGatePublished) {
+        AppleSocSleepGateLookStart(&gSocGate, &gSocGateLook, ReadGenericTimerCount(), SocGateHvc,
+                                   NULL);
+        SocGateEpochEnd();
+    }
 
     for (ULONG i = 0; i < gProfile->DomainCount; i++)
         (VOID)ReadDomainCurrentState(i);

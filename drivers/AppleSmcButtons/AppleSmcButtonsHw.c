@@ -405,8 +405,10 @@ AppleSmcButtonsPollOnce(
 {
     NTSTATUS status;
     BOOLEAN down = FALSE;
+    BOOLEAN lidRead = TRUE;
     UINT32 prevPresses = Context->PressCount;
 
+    Context->Settled = FALSE;
     AppleSmcButtonsCheckWake(Context);
 
     if (!Context->Link.Open) {
@@ -448,7 +450,9 @@ AppleSmcButtonsPollOnce(
         InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0 ||
         (Context->LidPollTick % 8u) == 0u) {
         BOOLEAN closed = FALSE;
-        if (NT_SUCCESS(AppleSmcButtonsLinkReadLidClosed(&Context->Link, &closed))) {
+
+        lidRead = NT_SUCCESS(AppleSmcButtonsLinkReadLidClosed(&Context->Link, &closed));
+        if (lidRead) {
             Context->LidPollCount++;
             AppleSmcButtonsLidReport(Context, closed);
             if (!Context->LidStateKnown) {
@@ -485,6 +489,8 @@ AppleSmcButtonsPollOnce(
         }
     }
     Context->LidPollTick++;
+    Context->Settled = lidRead && !Context->PressActive && !Context->Wake.swallow &&
+                       !Context->ReleasePending && !Context->KeysAsserted;
 
     AppleSmcButtonsPublishTelemetry(Context);
 }
@@ -503,7 +509,7 @@ AppleSmcButtonsPollRoutine(
         BOOLEAN off = InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0;
         /* PollWake is set by every look the sleep driver asks for, by the one
          * after its epoch too, so an epoch that ends right here is not missed. */
-        BOOLEAN looks = off && AppleSocSleepGateLooks(context->Gate) != 0;
+        BOOLEAN looks = off && context->Settled && AppleSocSleepGateLooks(context->Gate) != 0;
         ULONG periodMs = off ? APPLE_SMC_BUTTONS_POLL_DISPLAY_OFF_MS
                              : APPLE_SMC_BUTTONS_POLL_INTERVAL_MS;
         NTSTATUS wait;
@@ -538,6 +544,7 @@ AppleSmcButtonsStartPolling(
         return STATUS_SUCCESS;
 
     KeClearEvent(&Context->PollStop);
+    Context->Settled = FALSE;
     Context->PressActive = FALSE;
     Context->LongFired = FALSE;
 

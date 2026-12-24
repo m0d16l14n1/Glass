@@ -51,7 +51,9 @@
  * 60 ms poll catches every deliberate press while keeping the SMC command rate
  * negligible.  With the display off, a timer this short would keep the SoC from
  * ever sleeping: while the sleep driver says when to look (AppleSocSleepGate.h,
- * 25 to 28), the thread waits for that and has no timer. */
+ * 25 to 28), the thread waits for that and has no timer. It keeps the timer, and
+ * the SoC awake with it, while a poll left something to do: a read that failed, a
+ * key still held, a chord to release. A sleep would put that off to the next wake. */
 #define APPLE_SMC_BUTTONS_POLL_INTERVAL_MS 60u
 #define APPLE_SMC_BUTTONS_POLL_DISPLAY_OFF_MS 250u
 
@@ -132,6 +134,8 @@ typedef struct _APPLE_SMC_BUTTONS_CONTEXT {
     uint64_t WakeSeen;
     struct ntasi_smcbtn_wake Wake;
     UINT32 WakePresses;
+    /* The last poll read both switches and left nothing for the next one. */
+    BOOLEAN Settled;
 
     /*
      * PowerButtonMode (driver parameter, default 0): 0 = a press is a Windows
@@ -153,6 +157,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_SMC_BUTTONS_CONTEXT,
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD AppleSmcButtonsEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE AppleSmcButtonsEvtPrepareHardware;
+EVT_WDF_DEVICE_RELEASE_HARDWARE AppleSmcButtonsEvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY AppleSmcButtonsEvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT AppleSmcButtonsEvtD0Exit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP AppleSmcButtonsEvtSelfManagedIoCleanup;

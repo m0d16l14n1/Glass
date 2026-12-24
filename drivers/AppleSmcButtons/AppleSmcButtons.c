@@ -251,6 +251,7 @@ AppleSmcButtonsEvtDeviceAdd(
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
     callbacks.EvtDevicePrepareHardware = AppleSmcButtonsEvtPrepareHardware;
+    callbacks.EvtDeviceReleaseHardware = AppleSmcButtonsEvtReleaseHardware;
     callbacks.EvtDeviceD0Entry = AppleSmcButtonsEvtD0Entry;
     callbacks.EvtDeviceD0Exit = AppleSmcButtonsEvtD0Exit;
     callbacks.EvtDeviceSelfManagedIoCleanup =
@@ -427,6 +428,27 @@ AppleSmcButtonsEvtPrepareHardware(
     return STATUS_SUCCESS;
 }
 
+/* What PrepareHardware registered points at the device context. The poll thread is gone by now. */
+NTSTATUS
+AppleSmcButtonsEvtReleaseHardware(
+    WDFDEVICE Device,
+    WDFCMRESLIST ResourcesTranslated
+    )
+{
+    PAPPLE_SMC_BUTTONS_CONTEXT context = AppleSmcButtonsGetContext(Device);
+
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    PAGED_CODE();
+
+    if (context->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
+        context->DisplayStateHandle = NULL;
+    }
+    AppleSmcButtonsGateClose(context);
+    return STATUS_SUCCESS;
+}
+
 /*
  * Read a DWORD from the devnode's Device parameters key, returning Default when
  * the value is absent or unreadable.  Used only for the optional long-press
@@ -529,13 +551,7 @@ AppleSmcButtonsEvtSelfManagedIoCleanup(
 
     PAGED_CODE();
 
-    if (context->DisplayStateHandle != NULL) {
-        PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
-        context->DisplayStateHandle = NULL;
-    }
-    /* First the thread, which may rest on the gate's word; its stop event ends any wait. */
     AppleSmcButtonsStopPolling(context);
-    AppleSmcButtonsGateClose(context);
     AppleSmcButtonsDeleteVhf(context);
     AppleSmcButtonsLinkClose(&context->Link);
 }
