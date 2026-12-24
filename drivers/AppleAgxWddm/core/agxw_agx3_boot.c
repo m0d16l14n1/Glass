@@ -1565,6 +1565,7 @@ static int drain_reports(struct agxw_g17_boot *b, int *recovery)
                     {
                         *recovery = 1;
                         b->trace.recovery_events++;
+                        b->recovery_log.reported = ld32(p, record + 12u);
                     }
                     else if (type == 1u && role == AGXW_G17_ROLE_GFX)
                     {
@@ -2147,6 +2148,59 @@ int agxw_g17_boot_m5_host_port_advance(struct agxw_g17_boot *b, uint8_t qid)
     return 0;
 }
 
+/* ---- What the host found at each halt ---- */
+
+#define SGX_CORE_PSTATE 0xe01000u /* readable with the GPU off: 0 in the low nibble */
+#define SGX_CORE_PSTATE_MASK 0xfu
+#define SGX_FAULT_INFO 0xd8c0u
+#define SGX_FAULT_ADDRESS 0xd8c8u
+
+struct agxw_g17_recovery_event *agxw_g17_boot_recovery_event(struct agxw_g17_boot *b)
+{
+    const uint32_t keep = AGXW_G17_RECOVERY_LOG_FIRST;
+    uint32_t n;
+    if (b == NULL || b->recovery_log.count == 0u)
+        return NULL;
+    n = b->recovery_log.count - 1u;
+    if (n >= AGXW_G17_RECOVERY_LOG_EVENTS)
+        n = keep + (n - keep) % (AGXW_G17_RECOVERY_LOG_EVENTS - keep);
+    return &b->recovery_log.events[n];
+}
+
+/* The fault registers answer while the GPU has power, which a halted one keeps
+ * and one with work in flight as well; its performance state says so. */
+static struct agxw_g17_recovery_event *recovery_event_add(struct agxw_g17_boot *b, uint32_t kind)
+{
+    struct agxw_g17_recovery_log *log = &b->recovery_log;
+    struct agxw_g17_recovery_event *e;
+
+    log->magic = AGXW_G17_RECOVERY_LOG_MAGIC;
+    log->version = AGXW_G17_RECOVERY_LOG_VERSION;
+    log->size = sizeof(*log);
+    log->count++;
+    e = agxw_g17_boot_recovery_event(b);
+    memset(e, 0, sizeof(*e));
+    e->ordinal = log->count;
+    e->kind = kind;
+    e->blamed = AGXW_G17_RECOVERY_UNKNOWN;
+    e->counter = ticks(b);
+    if (b->powered_off || b->soc_held)
+        return e;
+    e->pstate = sgx_read(b, SGX_CORE_PSTATE);
+    if ((e->pstate & SGX_CORE_PSTATE_MASK) != 0u)
+    {
+        e->fault_info = hw_read64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_INFO);
+        e->fault_address = hw_read64(b, AGXW_G17_WINDOW_SGX, SGX_FAULT_ADDRESS);
+    }
+    return e;
+}
+
+void agxw_g17_boot_recovery_no_halt(struct agxw_g17_boot *b)
+{
+    if (b != NULL && agxw_g17_boot_recoverable(b))
+        (void)recovery_event_add(b, AGXW_G17_RECOVERY_EVENT_NO_HALT);
+}
+
 /* Each halt comes with one report, and either may be seen first. A report that
  * trails the halt it belongs to is dropped; any other one is a new halt. */
 static void recovery_note(struct agxw_g17_boot *b, int reported)
@@ -2161,7 +2215,12 @@ static void recovery_note(struct agxw_g17_boot *b, int reported)
     if (!reported)
         return;
     if (r->report_owed != 0u)
+    {
+        struct agxw_g17_recovery_event *e = agxw_g17_boot_recovery_event(b);
         r->report_owed = 0u;
+        if (e != NULL && e->kind == AGXW_G17_RECOVERY_EVENT_HALT)
+            e->blamed = b->recovery_log.reported;
+    }
     else
         r->pending = 1u;
 }
@@ -2252,6 +2311,7 @@ static int recovery_wait(struct agxw_g17_boot *b, uint32_t keep, uint32_t budget
 int agxw_g17_boot_recover(struct agxw_g17_boot *b, void (*on_halted)(void *ctx), void *ctx)
 {
     struct agxw_g17_recovery *r;
+    struct agxw_g17_recovery_event *e = NULL;
     uint8_t *p;
     uint32_t phase = RECOVERY_IDLE;
     int status;
@@ -2287,6 +2347,12 @@ int agxw_g17_boot_recover(struct agxw_g17_boot *b, void (*on_halted)(void *ctx),
     if (r->halts == 1u)
         r->first = r->last;
     r->generation = ld64(p, RECOVERY_GENERATION);
+    e = recovery_event_add(b, AGXW_G17_RECOVERY_EVENT_HALT);
+    e->generation = r->generation;
+    e->halt = r->last;
+    e->halt_us = r->halt_us;
+    if (r->report_owed == 0u)
+        e->blamed = b->recovery_log.reported;
     if (on_halted != NULL)
         on_halted(ctx);
     barrier(b); /* release: the targets precede the go-ahead */
@@ -2294,6 +2360,7 @@ int agxw_g17_boot_recover(struct agxw_g17_boot *b, void (*on_halted)(void *ctx),
     barrier(b);
     status = recovery_wait(b, RECOVERY_HOST_DONE, RECOVERY_RESET_US, &phase, &r->reset_us);
     r->phase_last = phase;
+    e->reset_us = r->reset_us;
     if (status == 0 && phase != RECOVERY_RESET_DONE)
         status = AGXW_G17_BOOT_ERR_REPORT;
     if (status != 0)
@@ -2310,6 +2377,8 @@ out:
     r->pending = 1u; /* still halted, as far as the host knows */
     r->failed++;
     r->last_error = status;
+    if (e != NULL)
+        e->status = status;
     return status;
 }
 

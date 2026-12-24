@@ -312,6 +312,29 @@ int agxw_g17_boot_recovery_pending(const struct agxw_g17_boot *b)
     return b != NULL && g_active_env != NULL && g_active_env->halted;
 }
 
+struct agxw_g17_recovery_event *agxw_g17_boot_recovery_event(struct agxw_g17_boot *b)
+{
+    if (b == NULL || b->recovery_log.count == 0u)
+        return NULL;
+    return &b->recovery_log.events[(b->recovery_log.count - 1u) % AGXW_G17_RECOVERY_LOG_EVENTS];
+}
+
+static void recovery_event(struct agxw_g17_boot *b, uint32_t kind)
+{
+    struct agxw_g17_recovery_event *event;
+    b->recovery_log.count++;
+    event = agxw_g17_boot_recovery_event(b);
+    memset(event, 0, sizeof(*event));
+    event->ordinal = b->recovery_log.count;
+    event->kind = kind;
+}
+
+void agxw_g17_boot_recovery_no_halt(struct agxw_g17_boot *b)
+{
+    if (agxw_g17_boot_recoverable(b))
+        recovery_event(b, AGXW_G17_RECOVERY_EVENT_NO_HALT);
+}
+
 /* The firmware's side: with the host's targets published it resets the GPU and
  * leaves every queue at its target, its kicks consumed. */
 int agxw_g17_boot_recover(struct agxw_g17_boot *b, void (*on_halted)(void *ctx), void *ctx)
@@ -322,6 +345,7 @@ int agxw_g17_boot_recover(struct agxw_g17_boot *b, void (*on_halted)(void *ctx),
         return AGXW_G17_BOOT_ERR_BUSY;
     e->recoveries++;
     e->doorbells_at_recovery = e->doorbells;
+    recovery_event(b, AGXW_G17_RECOVERY_EVENT_HALT);
     wr64(e->job.graph.cpu, TEST_POOL_COMPLETED, TEST_POOL_DONE);
     on_halted(ctx);
     wr64(e->job.graph.cpu, TEST_POOL_COMPLETED, TEST_POOL_DONE + 1u);
@@ -2022,8 +2046,11 @@ static void test_recover_draws(uint32_t depth, uint32_t finished, int keep_list)
         check(recover_submit_draw(&c) == 0, "recover draws: draw submitted");
     check(agxw_g17_job_recover(&e->job) == AGXW_G17_JOB_ERR_BUSY && e->recoveries == 0u &&
               e->job.inflight_count == depth && !e->job.faulted &&
-              e->job.recovery.attempts == 0u,
-          "recover draws: a GPU that was not halted is left alone");
+              e->job.recovery.attempts == 0u && e->boot.recovery_log.count == 1u &&
+              e->boot.recovery_log.events[0].kind == AGXW_G17_RECOVERY_EVENT_NO_HALT &&
+              e->boot.recovery_log.events[0].draws == depth &&
+              e->boot.recovery_log.events[0].newest[0] == c.draw,
+          "recover draws: a GPU that was not halted is left alone, and the wait logged");
     for (uint32_t i = 0; i < finished; i++)
         fw_complete_gen(e, 2u + i, 0, 1000u, 1100u, 1200u, 1300u);
     if (finished < depth)
@@ -2048,6 +2075,12 @@ static void test_recover_draws(uint32_t depth, uint32_t finished, int keep_list)
               (e->job.recovery.list[0] != 0u) == (keep_list != 0) &&
               rd64(e->job.job_list.cpu, 0u) == 0u && rd64(e->job.job_list.cpu, 8u) == TEST_JOB_LIST,
           "recover draws: what ended is recorded and the scheduler list is empty");
+    check(e->boot.recovery_log.count == 2u &&
+              e->boot.recovery_log.events[1].kind == AGXW_G17_RECOVERY_EVENT_HALT &&
+              e->boot.recovery_log.events[1].draws == depth - finished &&
+              e->boot.recovery_log.events[1].computes == 0u &&
+              e->boot.recovery_log.events[1].newest[0] == c.draw,
+          "recover draws: the halt is logged with what it met");
     check(e->job.recovery.pool_submitted == 2u * (1u + depth) &&
               e->job.recovery.pool_completed[0] == TEST_POOL_DONE &&
               e->job.recovery.pool_completed[1] == TEST_POOL_DONE + 1u,
@@ -2146,6 +2179,67 @@ static void test_recover_idle(void)
     fw_complete_compute_gen(e, c.dispatch, 1, 1u, 2u);
     check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_SERVICE_RETIRED,
           "recover idle: and runs");
+    recover_end(&c);
+}
+
+static int recover_filled(const struct agxw_g17_job_object *o, uint8_t value)
+{
+    const uint8_t *p = (const uint8_t *)o->memory.cpu;
+    for (uint64_t i = 0; i < o->bytes; i++)
+        if (p[i] != value)
+            return 0;
+    return o->bytes != 0u;
+}
+
+/* The target of a draw the reset ended starts over; one whose draws all finished,
+ * and everything when only dispatches ended, keeps its tile lists. */
+static void test_recover_targets(void)
+{
+    struct recover_case c;
+    struct test_env *e;
+    struct agxw_g17_job *j;
+    check(recover_begin(&c, 1) == 0, "recover targets: job object running");
+    e = c.e;
+    if (e == NULL)
+        return;
+    j = &e->job;
+    build_render_cmd(c.render, 512u, 256u, 1u, 1u, UINT64_C(0x1000100000));
+    check(recover_usable(&c, 0) && j->target_cache_count == 2u && j->active_target_slot == 1u,
+          "recover targets: a second target");
+    for (uint32_t round = 0u; round < 2u; round++)
+    {
+        const struct agxw_g17_job_object *lists[2] = {&j->target, &j->target_cache_extra[0].target};
+        const struct agxw_g17_job_object *tpc[2] = {&j->tpc, &j->target_cache_extra[0].tpc};
+        const uint8_t left = round == 0u ? 0xa5u : 0u;
+        uint8_t deflake[64];
+        check((round == 0u ? recover_submit_dispatch(&c) : recover_submit_draw(&c)) == 0,
+              "recover targets: work submitted");
+        for (uint32_t s = 0; s < 2u; s++)
+        {
+            memset(lists[s]->memory.cpu, 0xa5, (size_t)lists[s]->bytes);
+            memset(tpc[s]->memory.cpu, 0xa5, (size_t)tpc[s]->bytes);
+        }
+        memcpy(deflake, j->target_cache_extra[0].deflake.memory.cpu, sizeof(deflake));
+        if (round != 0u)
+            memset(j->target_cache_extra[0].deflake.memory.cpu, 0xa5, sizeof(deflake));
+        memset(j->ta_status.memory.cpu, 0xa5, (size_t)j->ta_status.bytes);
+        memset(j->fragment_status.memory.cpu, 0xa5, (size_t)j->fragment_status.bytes);
+        memset(j->auxiliary.memory.cpu, 0xa5, (size_t)j->auxiliary.bytes);
+        if (round != 0u) /* the draw's; before it, the last finished one's */
+            e->boot.signalled[0] = 0u;
+        e->halted = 1;
+        check(agxw_g17_job_recover(j) == 0 && j->recovery.completed == round + 1u &&
+                  j->recovery.targets_cleared == (round == 0u ? 0u : 2u),
+              "recover targets: reset");
+        check(recover_filled(lists[0], 0xa5u) && recover_filled(tpc[0], 0xa5u),
+              "recover targets: a finished target is left alone");
+        check(recover_filled(lists[1], left) && recover_filled(tpc[1], left) &&
+                  recover_filled(&j->ta_status, left) && recover_filled(&j->fragment_status, left) &&
+                  recover_filled(&j->auxiliary, left) &&
+                  memcmp(deflake, j->target_cache_extra[0].deflake.memory.cpu, sizeof(deflake)) == 0,
+              "recover targets: an interrupted one starts over");
+    }
+    check(recover_usable(&c, 1), "recover targets: the next draw runs");
     recover_end(&c);
 }
 
@@ -2255,6 +2349,7 @@ int main(void)
     test_recover_rearm();
     test_recover_mixed();
     test_recover_idle();
+    test_recover_targets();
     test_recover_failures();
     test_recover_again();
     test_recover_compute_install();

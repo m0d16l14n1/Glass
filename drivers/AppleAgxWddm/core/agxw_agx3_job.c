@@ -5336,6 +5336,32 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
 
 /* ---- A GPU reset by the firmware (drm_aurora fw.rs) ---------------------------------------- */
 
+/* The job's part of the recovery log's newest event. */
+static void recovery_describe(struct agxw_g17_job *j)
+{
+    struct agxw_g17_recovery_event *e = agxw_g17_boot_recovery_event(j->boot);
+    if (e == NULL)
+        return;
+    for (uint32_t i = 0; i < j->inflight_count; i++)
+    {
+        const struct agxw_g17_job_inflight_entry *ie =
+            &j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)];
+        const uint32_t compute = ie->phase == AGXW_G17_JOB_PHASE_COMPUTE;
+        *(compute ? &e->computes : &e->draws) += 1u;
+        e->newest[compute] = ie->generation;
+    }
+    if (j->graphics_ready && j->job_list.cpu != NULL)
+    {
+        e->list[0][0] = get64(j->job_list.cpu, 0);
+        e->list[0][1] = get64(j->job_list.cpu, 8);
+    }
+    if (j->compute_installed && j->compute_list.cpu != NULL)
+    {
+        e->list[1][0] = get64(j->compute_list.cpu, 0);
+        e->list[1][1] = get64(j->compute_list.cpu, 8);
+    }
+}
+
 /* While the GPU is halted: every queue restarts behind what the host published. */
 static void recovery_targets(void *ctx)
 {
@@ -5357,6 +5383,7 @@ static void recovery_targets(void *ctx)
         r->targets[2] = r->compute[2];
         agxw_g17_compute_recovery_target(j->compute_graph.cpu);
     }
+    recovery_describe(j);
 }
 
 /* Every queue stands at its target and the kicks published before are consumed. */
@@ -5413,6 +5440,44 @@ static void recovery_empty_list(uint8_t *list, uint64_t address, uint64_t *found
     }
 }
 
+/* A render the reset ended leaves the tile lists it was writing half written,
+ * and the next one into the same target starts from them. A finished render
+ * leaves them as it found them, so a cached target is otherwise reused as it is
+ * (drm_aurora clears them for every render). What a new target starts with: */
+static int recovery_clear_targets(struct agxw_g17_job *j)
+{
+    struct agxw_g17_job_object *status_objects[3] = {&j->ta_status, &j->fragment_status,
+                                                     &j->auxiliary};
+    uint64_t cleared = 0u;
+    int draws = 0, status;
+
+    for (uint32_t i = 0; i < j->inflight_count; i++)
+    {
+        const struct agxw_g17_job_inflight_entry *e =
+            &j->inflight[(j->inflight_head + i) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u)];
+        const uint32_t slot = e->target_slot;
+        if (e->phase != AGXW_G17_JOB_PHASE_DRAW)
+            continue;
+        draws = 1;
+        if (slot >= j->target_cache_count || (cleared & (UINT64_C(1) << slot)) != 0u)
+            continue;
+        cleared |= UINT64_C(1) << slot;
+        for (uint32_t n = 0; n < 2u; n++) /* the tile lists and the TPC; then the deflake page */
+        {
+            struct agxw_g17_job_object *o = target_slot_obj(j, slot, n);
+            memset(o->memory.cpu, 0, (size_t)o->bytes);
+        }
+        if ((status = encode_deflake_slot(j, slot, j->target_cache[slot].width,
+                                          j->target_cache[slot].height)) != 0)
+            return status;
+    }
+    for (uint32_t n = 0; draws && n < 3u; n++)
+        memset(status_objects[n]->memory.cpu, 0, (size_t)status_objects[n]->bytes);
+    j->recovery.targets_cleared |= cleared;
+    barrier(j);
+    return 0;
+}
+
 int agxw_g17_job_recover(struct agxw_g17_job *j)
 {
     struct agxw_g17_job_recovery *r;
@@ -5447,7 +5512,15 @@ int agxw_g17_job_recover(struct agxw_g17_job *j)
     }
     status = agxw_g17_boot_recover(j->boot, recovery_targets, j);
     if (status == AGXW_G17_BOOT_ERR_BUSY)
+    {
+        if (j->inflight_count != 0u)
+        {
+            /* Work that never ends and no halt: leave what the registers say. */
+            agxw_g17_boot_recovery_no_halt(j->boot);
+            recovery_describe(j);
+        }
         return AGXW_G17_JOB_ERR_BUSY;
+    }
     r->attempts++;
     if (status == 0)
         status = recovery_settle(j);
@@ -5465,6 +5538,11 @@ int agxw_g17_job_recover(struct agxw_g17_job *j)
     }
 
     r->pool_completed[1] = get64(j->graph.cpu, USC + USC_COMPLETED);
+    if ((status = recovery_clear_targets(j)) != 0)
+    {
+        r->failed++;
+        return r->last_status = status;
+    }
     r->list[0] = r->list[1] = 0u;
     if (j->graphics_ready)
     {

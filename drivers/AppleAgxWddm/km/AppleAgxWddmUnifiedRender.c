@@ -3087,6 +3087,12 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         RtlInitUnicodeString(&name, L"AgxwG17Recovery");
         (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, &record, (ULONG)sizeof(record));
     }
+    if (St->Boot != NULL && St->Boot->recovery_log.count != 0u)
+    {
+        RtlInitUnicodeString(&name, L"AgxwG17RecoveryLog");
+        (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, &St->Boot->recovery_log,
+                            (ULONG)sizeof(St->Boot->recovery_log));
+    }
     if (St->Boot != NULL && St->Boot->config.is_g15c && St->SharedJob != NULL)
     {
         UCHAR kvBuf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
@@ -4012,6 +4018,58 @@ static int AgxwG17rRetractActiveLocked(AGXW_G17R_STATE *St, USHORT Ddi, ULONG Wh
     St->ActiveSlot = 0u;
     St->ActiveRoot = 0u;
     return 0;
+}
+
+/* After a recovery the queues stand still, but the firmware goes on with what
+ * it keeps in the address space they ran in (the pools every VM maps at the
+ * same place). On the chips whose firmware halts the GPU itself that root stays
+ * published until the next hand-off or its VM's end, as drm_aurora does: with
+ * the empty root instead, each poll finds the GPU halted again by a fault that
+ * belongs to nobody, and the last one meets the next program's work. */
+static BOOLEAN AgxwG17rKeepsRoot(const AGXW_G17R_STATE *St)
+{
+    return !AgxwG17rIsV27Recoverable(St->Boot) && agxw_g17_boot_recoverable(St->Boot);
+}
+
+/* DeviceLock held, after a recovery: whose address space the halts belong to and
+ * what it holds at the fault address (AgxwG17RecoveryLog, diagnosis only). */
+static VOID AgxwG17rDescribeRecoveryLocked(AGXW_G17R_STATE *St)
+{
+    struct agxw_g17_recovery_log *log = &St->Boot->recovery_log;
+    const uint64_t root = St->ActiveSlot != 0u ? St->ActiveRoot : St->EmptyRoot;
+
+    for (ULONG i = 0u; i < AGXW_G17_RECOVERY_LOG_EVENTS; i++)
+    {
+        struct agxw_g17_recovery_event *e = &log->events[i];
+        const uint64_t va = (e->fault_address << 6) & ((UINT64_C(1) << 42) - 1u);
+        const ULONG index[3] = {(ULONG)(va >> 36), (ULONG)(va >> 25) & 2047u,
+                                (ULONG)(va >> 14) & 2047u};
+        uint64_t table = root;
+
+        if (e->ordinal == 0u || e->root != 0u)
+            continue;
+        e->root = root;
+        if (St->ActiveSlot != 0u && St->ActiveSlot < AGXW_G17R_SLOTS &&
+            St->Vm[St->ActiveSlot].Process != NULL)
+        {
+            const PAGXW_PROCESS process = (PAGXW_PROCESS)St->Vm[St->ActiveSlot].Process;
+            if (process->Magic == AGXW_PROCESS_MAGIC)
+                e->pid = (ULONG)(ULONG_PTR)process->OwnerProcessId;
+        }
+        if (e->fault_info == 0u || ((e->fault_info >> 17) & 0x3fu) != St->SharedContext)
+            continue;
+        for (ULONG level = 0u; level < 3u; level++)
+        {
+            const uint64_t cpu = AgxwG17rResolveTableCpuLocked(St, table);
+            if (cpu == 0u)
+                break;
+            e->walk[level] = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)cpu +
+                                                          (SIZE_T)index[level] * sizeof(uint64_t));
+            if ((e->walk[level] & NTASI_AGX_UAT_PTE_VALID) == 0u)
+                break;
+            table = e->walk[level] & NTASI_AGX_UAT_OFFSET_MASK;
+        }
+    }
 }
 
 /* Item 50 (H1, H2), DeviceLock held: publish Slot's recorded root into
@@ -6713,6 +6771,7 @@ static BOOLEAN AgxwG17rRecoverG15FaultLocked(AGXW_G17R_STATE *St, ULONG Slot, AG
 
     {
         const int rr = AgxwG17rV27JobRecover(job);
+        AgxwG17rDescribeRecoveryLocked(St);
         if (rr != 0)
         {
             const struct agxw_g15_recover_diag *rd = AgxwG17rV27RecoverDiag(St->Boot);
@@ -6729,7 +6788,7 @@ static BOOLEAN AgxwG17rRecoverG15FaultLocked(AGXW_G17R_STATE *St, ULONG Slot, AG
         }
     }
 
-    if (St->ActiveSlot == Slot)
+    if (St->ActiveSlot == Slot && !AgxwG17rKeepsRoot(St))
     {
         const int rt = AgxwG17rRetractActiveLocked(St, AGXW_G17_DDI_SERVICE,
                                                    AGXW_G17R_WHERE(Slot, Vm->Context, 0));
@@ -10842,9 +10901,14 @@ static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St)
 /* DeviceLock held, nothing in flight. The job knows where each queue goes on. */
 static int AgxwG17rRecoverIdleLocked(AGXW_G17R_STATE *St)
 {
+    int result;
+
     if (agxw_g17_boot_recoverable(St->Boot) && St->SharedJob != NULL && St->SharedJob->published)
-        return AgxwG17rV27JobRecover(St->SharedJob);
-    return AgxwG17rV27BootRecover(St->Boot);
+        result = AgxwG17rV27JobRecover(St->SharedJob);
+    else
+        result = AgxwG17rV27BootRecover(St->Boot);
+    AgxwG17rDescribeRecoveryLocked(St);
+    return result;
 }
 
 /* DeviceLock held, nothing in flight: take what the firmware said. FALSE: it
@@ -11411,13 +11475,14 @@ static BOOLEAN AgxwG17rTryRecoverTimeoutLocked(AGXW_G17R_STATE *St)
             int rst = (St->SharedJob != NULL && St->SharedJob->published)
                           ? AgxwG17rV27JobRecover(St->SharedJob)
                           : AgxwG17rV27BootRecover(St->Boot);
+            AgxwG17rDescribeRecoveryLocked(St);
             if (rst != 0)
                 return FALSE;
             (VOID)InterlockedIncrement(&St->G15Recoveries);
         }
         (VOID)InterlockedExchange(&St->TimeoutPending, 0);
         AgxwG17rDropAfterRecoveryLocked(St, TRUE, 0u);
-        if (St->ActiveSlot != 0u)
+        if (St->ActiveSlot != 0u && !AgxwG17rKeepsRoot(St))
         {
             ULONG oldActive = St->ActiveSlot;
             if (AgxwG17rRetractActiveLocked(St, AGXW_G17_DDI_RESET, 0u) == 0 &&
@@ -11463,7 +11528,7 @@ static BOOLEAN AgxwG17rTryRecoverTimeoutLocked(AGXW_G17R_STATE *St)
                 (VOID)InterlockedIncrement(&St->G15Recoveries);
                 (VOID)InterlockedExchange(&St->TimeoutPending, 0);
                 AgxwG17rDropAfterRecoveryLocked(St, TRUE, 0u);
-                if (St->ActiveSlot != 0u)
+                if (St->ActiveSlot != 0u && !AgxwG17rKeepsRoot(St))
                     (VOID)AgxwG17rRetractActiveLocked(St, AGXW_G17_DDI_RESET,
                                                       AGXW_G17R_WHERE(slot, vm->Context, 0));
                 if (St->SharedJobOwner != 0u)
@@ -11480,7 +11545,7 @@ static BOOLEAN AgxwG17rTryRecoverTimeoutLocked(AGXW_G17R_STATE *St)
         {
             (VOID)InterlockedExchange(&St->TimeoutPending, 0);
             AgxwG17rDropAfterRecoveryLocked(St, TRUE, 0u);
-            if (St->ActiveSlot != 0u)
+            if (St->ActiveSlot != 0u && !AgxwG17rKeepsRoot(St))
                 (VOID)AgxwG17rRetractActiveLocked(St, AGXW_G17_DDI_RESET,
                                                   AGXW_G17R_WHERE(slot, vm->Context, 0));
             if (St->SharedJobOwner != 0u)

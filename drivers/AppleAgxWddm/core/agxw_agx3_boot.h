@@ -612,6 +612,48 @@ struct agxw_g17_recovery {
     uint32_t reset_us;
 };
 
+/* One halt the host answered, or one wait it gave up on without a halt. The boot
+ * fills what the firmware and the registers say, the job what it had in flight,
+ * the platform whose address space it was (diagnosis only). */
+#define AGXW_G17_RECOVERY_LOG_MAGIC UINT32_C(0x48373147) /* 'G17H' */
+#define AGXW_G17_RECOVERY_LOG_VERSION 1u
+#define AGXW_G17_RECOVERY_LOG_FIRST 4u /* kept; the events after them rotate */
+#define AGXW_G17_RECOVERY_LOG_EVENTS 12u
+#define AGXW_G17_RECOVERY_UNKNOWN UINT32_C(0xffffffff)
+#define AGXW_G17_RECOVERY_EVENT_HALT 0u
+#define AGXW_G17_RECOVERY_EVENT_NO_HALT 1u
+
+struct agxw_g17_recovery_event {
+    uint64_t counter;       /* when the host took it */
+    uint64_t generation;    /* the firmware's count of resets */
+    uint64_t fault_info;    /* SGX +0xd8c0: 0 is no fault, or the GPU was off */
+    uint64_t fault_address; /* SGX +0xd8c8, in units of 64 bytes */
+    struct agxw_g17_recovery_halt halt;
+    uint32_t ordinal;       /* from 1 */
+    uint32_t kind;          /* AGXW_G17_RECOVERY_EVENT_* */
+    uint32_t blamed;        /* the queue its report names, or UNKNOWN */
+    int32_t status;         /* of the handshake */
+    uint32_t halt_us, reset_us;
+    uint32_t pstate;        /* the GPU's always-on performance state word */
+    uint32_t draws, computes; /* in flight */
+    uint32_t newest[2];     /* newest generation published: draw, compute */
+    uint32_t pid;           /* of the address space's owner */
+    uint64_t list[2][2];    /* the schedulers' job lists: head and tail */
+    uint64_t root;          /* of the address space the queues ran in */
+    uint64_t walk[3];       /* its entries for the fault address, top down */
+};
+_Static_assert(sizeof(struct agxw_g17_recovery_event) == 176, "AgxwG17RecoveryLog layout");
+
+struct agxw_g17_recovery_log {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t count;     /* events seen */
+    uint32_t reported;  /* the queue the last report named */
+    uint32_t reserved;
+    struct agxw_g17_recovery_event events[AGXW_G17_RECOVERY_LOG_EVENTS];
+};
+
 struct agxw_g17_boot {
     struct agxw_g17_boot_ops ops;
     struct agxw_g17_boot_config config;
@@ -690,6 +732,7 @@ struct agxw_g17_boot {
      * AGXW_G17_PROFILE_25G76 or AGXW_G17_PROFILE_26B123. */
     uint32_t profile;
     struct agxw_g17_recovery recovery;
+    struct agxw_g17_recovery_log recovery_log;
 };
 
 /* GPU registers read after a failure, once both CPUs are stopped (items
@@ -844,6 +887,10 @@ int agxw_g17_boot_poll(struct agxw_g17_boot *boot);
 int agxw_g17_boot_recoverable(const struct agxw_g17_boot *boot);
 int agxw_g17_boot_recovery_pending(const struct agxw_g17_boot *boot);
 int agxw_g17_boot_recover(struct agxw_g17_boot *boot, void (*on_halted)(void *ctx), void *ctx);
+/* The log's newest event, NULL before the first; and one more for a wait that
+ * ended without a halt. A new event overwrites the oldest rotating one. */
+struct agxw_g17_recovery_event *agxw_g17_boot_recovery_event(struct agxw_g17_boot *boot);
+void agxw_g17_boot_recovery_no_halt(struct agxw_g17_boot *boot);
 /* Non-zero if any GFX/GFX1 report or trace ring still has consumer != producer
  * (e.g., after drain_reports hit REPORT_LIMIT = 128). */
 int agxw_g17_boot_reports_pending(struct agxw_g17_boot *boot);

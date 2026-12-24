@@ -593,6 +593,7 @@ struct agxw_g17_job_recovery {
     uint64_t list[2];        /* the job lists' first word after the reset */
     uint64_t pool_submitted; /* shader pool stages counted at the halt */
     uint64_t pool_completed[2]; /* finished ones, at the halt and after the reset */
+    uint64_t targets_cleared;   /* target slots whose render a reset ended */
 };
 
 struct agxw_g17_job {
