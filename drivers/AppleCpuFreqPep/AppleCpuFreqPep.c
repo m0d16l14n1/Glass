@@ -1700,6 +1700,8 @@ static SOC_GATE_WAKE_ENTRY gSocGateWakeLog[SOC_GATE_WAKE_LOG];
 /* Diagnostics of the votes, for the epoch that ends: every role that voted, and the fewest missing. */
 static volatile LONG64 gSocGateDownEver = 0;
 static volatile LONG64 gSocGateFewestMissing = 0;
+/* Per role, of the epoch's looks: how many found it missing, and how many found nothing else missing. */
+static volatile LONG gSocGateMissing[2][APPLE_SOC_ROLE_COUNT];
 
 static uint64_t
 SocGateHvc(void *Context, uint64_t Op)
@@ -1777,12 +1779,31 @@ SocGateWakeHvc(void *Context, uint64_t *Raw)
     return record;
 }
 
+static VOID
+SocGateCountMissing(VOID)
+{
+    const ULONG64 missing =
+        gSocGate.Required & ~(ULONG64)APPLE_SOC_GATE_LOAD64(&gSocGate.Down);
+    ULONG r;
+
+    if (!gSocGate.EpochActive)
+        return;
+    for (r = 0; r < APPLE_SOC_ROLE_COUNT; r++) {
+        if ((missing & APPLE_SOC_ROLE_BIT(r)) == 0)
+            continue;
+        InterlockedIncrementNoFence(&gSocGateMissing[0][r]);
+        if (missing == APPLE_SOC_ROLE_BIT(r))
+            InterlockedIncrementNoFence(&gSocGateMissing[1][r]);
+    }
+}
+
 /* Gate failure mode 28: the record first, then the notice. At or below DISPATCH_LEVEL, any CPU. */
 static VOID
 SocGateLookNow(VOID)
 {
     uint64_t raw;
 
+    SocGateCountMissing();
     if (AppleSocSleepGateLookRun(&gSocGate, &gSocGateLook, SocGateHvc, SocGateWakeHvc, NULL,
                                  &raw)) {
         SOC_GATE_WAKE_ENTRY *e =
@@ -1916,6 +1937,7 @@ SocGateEpochStart(VOID)
         return;
     InterlockedExchange64(&gSocGateDownEver, 0);
     InterlockedExchange64(&gSocGateFewestMissing, (LONG64)gSocGate.Required);
+    RtlZeroMemory((PVOID)gSocGateMissing, sizeof(gSocGateMissing));
     AppleSocSleepGateLookStart(&gSocGate, &gSocGateLook, ReadGenericTimerCount(), SocGateHvc,
                                NULL);
     AppleSocSleepGateEpochEnter(&gSocGate, SocGateHvc, NULL);
@@ -1940,6 +1962,15 @@ SocGateTraceValue(PCWSTR Name, ULONG Value)
 
     RtlInitUnicodeString(&name, Name);
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &Value, sizeof(Value));
+}
+
+static VOID
+SocGateTraceBinary(PCWSTR Name, const VOID *Value, ULONG Size)
+{
+    UNICODE_STRING name;
+
+    RtlInitUnicodeString(&name, Name);
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_BINARY, (PVOID)Value, Size);
 }
 
 /* Failure mode 12: the counters go out here, at PASSIVE_LEVEL, never from Evaluate. */
@@ -1967,12 +1998,9 @@ SocGateTrace(VOID)
     SocGateTraceValue(L"SocGateFewestMissing", (ULONG)ReadNoFence64(&gSocGateFewestMissing));
     SocGateTraceValue(L"SocGateLooks", gSocGateLook.Looks);
     SocGateTraceValue(L"SocGateSleeps", gSocGateLook.Sleeps);
-    if (gSocGateLook.Sleeps != 0) {
-        UNICODE_STRING name;
-
-        RtlInitUnicodeString(&name, L"SocGateWakeLog");
-        (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_BINARY, gSocGateWakeLog, sizeof(gSocGateWakeLog));
-    }
+    SocGateTraceBinary(L"SocGateMissing", (const VOID *)gSocGateMissing, sizeof(gSocGateMissing));
+    if (gSocGateLook.Sleeps != 0)
+        SocGateTraceBinary(L"SocGateWakeLog", gSocGateWakeLog, sizeof(gSocGateWakeLog));
 }
 
 static VOID
