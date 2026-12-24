@@ -223,7 +223,6 @@ typedef struct _ANE_J804_HANDOFF {
 #define ANE_PEER_SETTLE_QUIET_US      10000ULL
 #define ANE_PEER_SETTLE_LIMIT_US      100000ULL
 #define ANE_PEER_POLL_100NS           (-20000LL)     /* 2 ms */
-#define ANE_PEER_IDLE_100NS           (-1000000LL)   /* 100 ms */
 #define ANE_PEER_REF_WAIT_100NS       (-300000000LL) /* 30 s */
 
 /* H16/H17 command sizes & offsets */
@@ -4415,7 +4414,9 @@ AnePeerCallback(_In_opt_ PVOID CallbackContext, _In_opt_ PVOID Argument1,
 /*
  * Serve the firmware while the peer is attached: the ISP's work comes while
  * no request of ours waits. Woken by the IRQ (DPC) and every 2 ms, since the
- * IRQ line is not guaranteed to be connected.
+ * IRQ line is not guaranteed to be connected. Without a peer there is nothing
+ * to look at: no timer, which would keep the SoC from sleeping in standby.
+ * Attach sets PeerWake once PeerOn is set.
  */
 static VOID
 AnePeerThread(_In_ PVOID StartContext)
@@ -4425,9 +4426,9 @@ AnePeerThread(_In_ PVOID StartContext)
 
     for (;;) {
         LARGE_INTEGER timeout;
-        timeout.QuadPart = dev->PeerOn ? ANE_PEER_POLL_100NS : ANE_PEER_IDLE_100NS;
+        timeout.QuadPart = ANE_PEER_POLL_100NS;
         NTSTATUS wt = KeWaitForMultipleObjects(2u, objs, WaitAny, Executive, KernelMode,
-                                               FALSE, &timeout, NULL);
+                                               FALSE, dev->PeerOn ? &timeout : NULL, NULL);
         if (wt == STATUS_WAIT_0)
             break;
         if (!dev->PeerOn)
