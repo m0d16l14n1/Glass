@@ -4062,7 +4062,10 @@ static VOID AgxwG17rDescribeRecoveryLocked(AGXW_G17R_STATE *St)
         {
             const uint64_t cpu = AgxwG17rResolveTableCpuLocked(St, table);
             if (cpu == 0u)
+            {
+                e->walk[level] = UINT64_MAX; /* no such table: not an empty entry */
                 break;
+            }
             e->walk[level] = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)cpu +
                                                           (SIZE_T)index[level] * sizeof(uint64_t));
             if ((e->walk[level] & NTASI_AGX_UAT_PTE_VALID) == 0u)

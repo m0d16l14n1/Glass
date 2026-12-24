@@ -640,7 +640,7 @@ struct agxw_g17_recovery_event {
     uint32_t pid;           /* of the address space's owner */
     uint64_t list[2][2];    /* the schedulers' job lists: head and tail */
     uint64_t root;          /* of the address space the queues ran in */
-    uint64_t walk[3];       /* its entries for the fault address, top down */
+    uint64_t walk[3];       /* its entries for the address, top down; ~0: no such table */
 };
 _Static_assert(sizeof(struct agxw_g17_recovery_event) == 176, "AgxwG17RecoveryLog layout");
 
