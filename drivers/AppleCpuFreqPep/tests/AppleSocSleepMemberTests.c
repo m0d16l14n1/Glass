@@ -608,10 +608,11 @@ test_bind_once(void)
     CHECK(members[APPLE_SOC_ROLE_ANS].Gate == NULL);
     /* 21: this version, but smaller than the member knows it. */
     other.Version = APPLE_SOC_SLEEP_GATE_VERSION;
-    other.Size = (uint32_t)sizeof(other) - 8u;
+    other.Size = APPLE_SOC_SLEEP_GATE_BASE_SIZE - 8u;
     AppleSocSleepMemberQuery(&members[APPLE_SOC_ROLE_ANS], &other);
     CHECK(members[APPLE_SOC_ROLE_ANS].Gate == NULL);
-    other.Size = (uint32_t)sizeof(other);
+    /* 26: a PEP from before LOOK is as good as ever for a vote. */
+    other.Size = APPLE_SOC_SLEEP_GATE_BASE_SIZE;
     AppleSocSleepMemberQuery(&members[APPLE_SOC_ROLE_ANS], &other);
     CHECK(members[APPLE_SOC_ROLE_ANS].Gate == &other);
 }

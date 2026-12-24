@@ -61,6 +61,31 @@
  *     other role is down: AppleSocSleepGateOthersDown. That is a look, not a lock: another role
  *     may start right after it. Nothing rests on it; op 4 still needs every vote (1), and the MTP's
  *     driver looks again while it is idle (AppleMtpSleepCore.h).
+ * 25. A driver that looks at its hardware on a timer while the display is off (a button, a lid).
+ *     Aura sleeps the SoC only when every guest timer is seconds away, so one short timer keeps the
+ *     SoC awake for the whole standby. The PEP gives such a driver a clock that is no timer:
+ *     APPLE_SOC_SLEEP_GATE_LOOK, from its own idle exits. In a standby epoch Aura ends every idle
+ *     wait 25 times a second while the SoC is awake, once after a SoC sleep, and never during one.
+ * 26. A driver rests on LOOK and none comes: its key or lid is never seen. It may rest only while
+ *     AppleSocSleepGateLooks says so:
+ *       - a PEP from before LOOK: its Size is smaller, so the driver keeps its timer;
+ *       - no epoch, or an Aura without the SoC sleep: nothing bounds an idle wait there;
+ *       - the epoch ends while the driver rests: the PEP sends one LOOK after EpochActive is clear,
+ *         and the driver looks at AppleSocSleepGateLooks again before every wait.
+ *     A LOOK comes only when some CPU goes through idle. In standby one always does; if none did,
+ *     the driver would be late, not deaf.
+ * 27. LOOK sent when a vote or the allowance changes would feed itself: a driver that looks sends
+ *     an SMC command, and every SMC command takes the SMC's vote back and gives it again. So LOOK
+ *     follows time and SoC sleeps only.
+ * 28. The key press that woke the SoC. Aura took the SMC's notice of it while it woke the SMC, and
+ *     the key may be up again before a driver looks, so the driver would never hear of it and the
+ *     Mac would go back to sleep. Aura keeps what woke the SoC (AURASTBY op 12); the PEP copies it
+ *     into WakeRecord, then WakeGeneration, before the LOOK that follows a sleep. A second sleep
+ *     cannot overwrite a record nobody read: the LOOK's DPC runs before its CPU idles again, and a
+ *     sleep needs every CPU idle. No answer, or an Aura without the op, is a record of 0: nothing
+ *     is known, and the driver goes by what its hardware says.
+ * 29. LOOK callbacks may run on two CPUs at once, at DISPATCH_LEVEL: they only set events and
+ *     flags.
  *
  * The protocol, all at PASSIVE_LEVEL except the vote helpers:
  *  - The PEP creates \Callback\AppleSocSleepGate, registers on it, and notifies
@@ -69,19 +94,23 @@
  *    notifies (APPLE_SOC_SLEEP_GATE_HELLO, &gatePointer); the PEP fills the pointer in.
  *  - At each epoch start the PEP notifies (APPLE_SOC_SLEEP_GATE_QUERY, gate); a driver whose
  *    hardware is stopped votes down again from its callback.
+ *  - During an epoch it notifies (APPLE_SOC_SLEEP_GATE_LOOK, gate) a few times a second while the
+ *    SoC is awake, at once after a SoC sleep, and once after the epoch (25 to 29). DISPATCH_LEVEL.
  *  - The gate is a static of the PEP, which never unloads, so the pointer stays valid.
  *  - A driver that unloads votes up (if down) and unregisters.
  */
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define APPLE_SOC_SLEEP_GATE_CALLBACK_NAME L"\\Callback\\AppleSocSleepGate"
 #define APPLE_SOC_SLEEP_GATE_VERSION       3u
 
-/* Argument1 of ExNotifyCallback; Argument2 is the gate (ANNOUNCE, QUERY) or APPLE_SOC_SLEEP_GATE ** (HELLO). */
+/* Argument1 of ExNotifyCallback; Argument2 is the gate (ANNOUNCE, QUERY, LOOK) or APPLE_SOC_SLEEP_GATE ** (HELLO). */
 #define APPLE_SOC_SLEEP_GATE_ANNOUNCE ((void *)(uintptr_t)0x47415445u) /* "GATE" */
 #define APPLE_SOC_SLEEP_GATE_HELLO    ((void *)(uintptr_t)0x48454c4fu) /* "HELO" */
 #define APPLE_SOC_SLEEP_GATE_QUERY    ((void *)(uintptr_t)0x51554552u) /* "QUER" */
+#define APPLE_SOC_SLEEP_GATE_LOOK     ((void *)(uintptr_t)0x4c4f4f4bu) /* "LOOK" */
 
 /*
  * Roles: the coprocessors Aura's T8142 sleep needs stopped or handed over by their owner, by the
@@ -114,6 +143,16 @@ enum apple_soc_sleep_role {
  */
 #define APPLE_SOC_SLEEP_GEN_VALID (1ull << 63)
 
+/*
+ * 28: AURASTBY op 12, what woke the SoC from its last sleep, as Aura read it from the SMC. Without
+ * VALID the rest means nothing; with UNREAD the SMC gave no answer.
+ */
+#define APPLE_SOC_SLEEP_WAKE_VALID  (1ull << 63)
+#define APPLE_SOC_SLEEP_WAKE_BUTTON (1ull << 32) /* the power button */
+#define APPLE_SOC_SLEEP_WAKE_LID    (1ull << 33)
+#define APPLE_SOC_SLEEP_WAKE_OTHER  (1ull << 34) /* something else the SMC watches */
+#define APPLE_SOC_SLEEP_WAKE_UNREAD (1ull << 35)
+
 typedef struct apple_soc_sleep_gate APPLE_SOC_SLEEP_GATE;
 
 struct apple_soc_sleep_gate {
@@ -142,7 +181,13 @@ struct apple_soc_sleep_gate {
     volatile uint32_t DriverRevokes;
     volatile uint32_t Rechecks;  /* 5 */
     volatile uint64_t LastAllowRet;
+    /* 25 to 29, at the end: a PEP without them has a smaller Size, and drivers built with them still
+     * bind its gate (APPLE_SOC_SLEEP_GATE_BASE_SIZE). */
+    volatile uint64_t WakeRecord;     /* op 12 after the last SoC sleep; 0: nothing is known */
+    volatile uint64_t WakeGeneration; /* the op 6 word WakeRecord belongs to; written after it */
 };
+
+#define APPLE_SOC_SLEEP_GATE_BASE_SIZE ((uint32_t)offsetof(APPLE_SOC_SLEEP_GATE, WakeRecord))
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
@@ -214,6 +259,36 @@ AppleSocSleepGateOthersDown(APPLE_SOC_SLEEP_GATE *Gate, enum apple_soc_sleep_rol
     if ((Gate->Required & bit) == 0 || !Gate->EpochActive || !Gate->GenerationValid)
         return 0;
     return ((APPLE_SOC_GATE_LOAD64(&Gate->Down) | bit) & Gate->Required) == Gate->Required;
+}
+
+/*
+ * 26: whether LOOK comes from now on, so a driver may wait for it without a timer. Look again
+ * before every wait. Any IRQL.
+ */
+static inline int
+AppleSocSleepGateLooks(const APPLE_SOC_SLEEP_GATE *Gate)
+{
+    return Gate != 0 && Gate->Size >= sizeof(APPLE_SOC_SLEEP_GATE) && Gate->EpochActive != 0 &&
+           Gate->GenerationValid != 0;
+}
+
+/*
+ * 28: what woke the SoC, once for each sleep: the record if its generation is not *Seen, else 0.
+ * Any IRQL; one reader at a time.
+ */
+static inline uint64_t
+AppleSocSleepGateWake(APPLE_SOC_SLEEP_GATE *Gate, uint64_t *Seen)
+{
+    uint64_t gen, record;
+
+    if (Gate == 0 || Gate->Size < sizeof(APPLE_SOC_SLEEP_GATE))
+        return 0;
+    gen = APPLE_SOC_GATE_LOAD64(&Gate->WakeGeneration);
+    if (gen == *Seen)
+        return 0;
+    *Seen = gen;
+    record = APPLE_SOC_GATE_LOAD64(&Gate->WakeRecord);
+    return (record & APPLE_SOC_SLEEP_WAKE_VALID) != 0 ? record : 0;
 }
 
 /*
@@ -360,7 +435,7 @@ static inline void
 AppleSocSleepMemberQuery(APPLE_SOC_SLEEP_MEMBER *Member, APPLE_SOC_SLEEP_GATE *Gate)
 {
     if (Gate != 0 && Gate->Version == APPLE_SOC_SLEEP_GATE_VERSION &&
-        Gate->Size >= sizeof(APPLE_SOC_SLEEP_GATE))
+        Gate->Size >= APPLE_SOC_SLEEP_GATE_BASE_SIZE)
         (void)APPLE_SOC_GATE_CASPTR(&Member->Gate, Gate);
     AppleSocSleepMemberSync(Member);
 }

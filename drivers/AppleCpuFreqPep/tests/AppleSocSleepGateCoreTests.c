@@ -457,9 +457,102 @@ test_others_down(void)
     CHECK(!AppleSocSleepGateOthersDown(&gate, mtp));
 }
 
+static uint64_t wake_word;
+static unsigned op12;
+
+static uint64_t
+model_wake(void *ctx, uint64_t *raw)
+{
+    (void)ctx;
+    op12++;
+    *raw = 0x101u;
+    return wake_word;
+}
+
+/* 25 to 29: when LOOK is due, and what it carries. */
+static void
+test_look(void)
+{
+    APPLE_SOC_GATE_LOOK look;
+    APPLE_SOC_SLEEP_GATE old;
+    uint64_t raw, seen = 0;
+
+    memset(&look, 0, sizeof(look));
+    look.Interval = 250;
+    op12 = 0;
+    wake_word = APPLE_SOC_SLEEP_WAKE_VALID | APPLE_SOC_SLEEP_WAKE_BUTTON;
+    setup(APPLE_SOC_ROLE_ALL);
+
+    /* 26: nothing before the epoch, whatever the clock says. */
+    CHECK(!AppleSocSleepGateLooks(NULL) && !AppleSocSleepGateLooks(&gate));
+    CHECK(!AppleSocSleepGateLookDue(&gate, &look, 100000, model_hvc, &aura));
+
+    aura.sleeps = 3; /* sleeps of an earlier epoch */
+    AppleSocSleepGateLookStart(&gate, &look, 1000, model_hvc, &aura);
+    enter();
+    CHECK(AppleSocSleepGateLooks(&gate));
+    /* 27: by time, whatever is voted meanwhile, and once for each interval. */
+    CHECK(!AppleSocSleepGateLookDue(&gate, &look, 1249, model_hvc, &aura));
+    all_down();
+    CHECK(aura.allowed);
+    CHECK(!AppleSocSleepGateLookDue(&gate, &look, 1249, model_hvc, &aura));
+    CHECK(AppleSocSleepGateLookDue(&gate, &look, 1250, model_hvc, &aura));
+    CHECK(!AppleSocSleepGateLookDue(&gate, &look, 1250, model_hvc, &aura));
+    /* A CPU that read the clock before the last LOOK is not a wrapped interval. */
+    CHECK(!AppleSocSleepGateLookDue(&gate, &look, 1240, model_hvc, &aura));
+    CHECK(!AppleSocSleepGateLookRun(&gate, &look, model_hvc, model_wake, &aura, &raw));
+    CHECK(op12 == 0 && raw == 0 && AppleSocSleepGateWake(&gate, &seen) == 0);
+
+    /* 28: at once after a sleep, on every CPU until the LOOK ran; its record once. */
+    aura.sleeps++;
+    CHECK(AppleSocSleepGateLookDue(&gate, &look, 1251, model_hvc, &aura));
+    CHECK(AppleSocSleepGateLookDue(&gate, &look, 1252, model_hvc, &aura));
+    CHECK(AppleSocSleepGateWake(&gate, &seen) == 0);
+    CHECK(AppleSocSleepGateLookRun(&gate, &look, model_hvc, model_wake, &aura, &raw));
+    CHECK(raw == 0x101u && op12 == 1);
+    CHECK(!AppleSocSleepGateLookRun(&gate, &look, model_hvc, model_wake, &aura, &raw)); /* 29 */
+    CHECK(op12 == 1 && look.Sleeps == 1 && look.Looks == 3);
+    CHECK(!AppleSocSleepGateLookDue(&gate, &look, 1253, model_hvc, &aura));
+    CHECK(AppleSocSleepGateWake(&gate, &seen) == wake_word);
+    CHECK(AppleSocSleepGateWake(&gate, &seen) == 0);
+
+    /* 28: the next sleep's record is its own; one nobody could read is no record. */
+    aura.sleeps++;
+    wake_word = APPLE_SOC_SLEEP_WAKE_BUTTON;
+    CHECK(AppleSocSleepGateLookRun(&gate, &look, model_hvc, model_wake, &aura, &raw));
+    CHECK(AppleSocSleepGateWake(&gate, &seen) == 0);
+
+    /* 25: a device is up again (the SMC, while a driver looks): LOOK goes on by time. */
+    AppleSocSleepGateUp(&gate, APPLE_SOC_ROLE_SMC, gens[APPLE_SOC_ROLE_SMC]);
+    CHECK(!aura.allowed && AppleSocSleepGateLooks(&gate));
+    CHECK(AppleSocSleepGateLookDue(&gate, &look, 1502, model_hvc, &aura));
+
+    /* 26: the epoch is over. */
+    exit_epoch();
+    CHECK(!AppleSocSleepGateLooks(&gate));
+    CHECK(!AppleSocSleepGateLookDue(&gate, &look, 100000, model_hvc, &aura));
+
+    /* 26: an Aura that cannot sleep the SoC promises no end to an idle wait. */
+    setup(APPLE_SOC_ROLE_ALL);
+    aura.has_generation = 0;
+    AppleSocSleepGateLookStart(&gate, &look, 1000, model_hvc, &aura);
+    enter();
+    CHECK(!AppleSocSleepGateLooks(&gate));
+    CHECK(!AppleSocSleepGateLookDue(&gate, &look, 100000, model_hvc, &aura));
+
+    /* 26, 28: a PEP from before LOOK. */
+    old = gate;
+    old.Size = APPLE_SOC_SLEEP_GATE_BASE_SIZE;
+    old.GenerationValid = 1;
+    old.WakeGeneration = 77;
+    CHECK(old.EpochActive && !AppleSocSleepGateLooks(&old));
+    CHECK(AppleSocSleepGateWake(&old, &seen) == 0 && AppleSocSleepGateWake(NULL, &seen) == 0);
+}
+
 int
 main(void)
 {
+    test_look();
     test_others_down();
     test_decide_table();
     test_required_from_adt();

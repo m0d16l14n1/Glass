@@ -146,3 +146,50 @@ AppleSocSleepGateEpochExit(APPLE_SOC_SLEEP_GATE *Gate)
     Store32(&Gate->Sent, 0u);
     (void)APPLE_SOC_GATE_INC64(&Gate->Seq);
 }
+
+void
+AppleSocSleepGateLookStart(APPLE_SOC_SLEEP_GATE *Gate, APPLE_SOC_GATE_LOOK *Look, uint64_t Now,
+                           APPLE_SOC_GATE_HVC Hvc, void *Context)
+{
+    APPLE_SOC_GATE_STORE64(&Look->Generation, AppleSocSleepGateGenerationWith(Gate, Hvc, Context));
+    APPLE_SOC_GATE_STORE64(&Look->Last, Now);
+}
+
+int
+AppleSocSleepGateLookDue(APPLE_SOC_SLEEP_GATE *Gate, APPLE_SOC_GATE_LOOK *Look, uint64_t Now,
+                         APPLE_SOC_GATE_HVC Hvc, void *Context)
+{
+    uint64_t last;
+
+    if (!Load32(&Gate->EpochActive) || !Load32(&Gate->GenerationValid))
+        return 0;
+    /* 28: at once after a sleep, which only an allowance can bring. */
+    if (Load32(&Gate->Sent) && AppleSocSleepGateGenerationWith(Gate, Hvc, Context) !=
+                                   APPLE_SOC_GATE_LOAD64(&Look->Generation)) {
+        APPLE_SOC_GATE_STORE64(&Look->Last, Now);
+        return 1;
+    }
+    /* 27: time only. One CPU of those that see it due takes it. */
+    last = APPLE_SOC_GATE_LOAD64(&Look->Last);
+    if ((int64_t)(Now - last) < (int64_t)Look->Interval)
+        return 0;
+    return __atomic_compare_exchange_n(&Look->Last, &last, Now, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+int
+AppleSocSleepGateLookRun(APPLE_SOC_SLEEP_GATE *Gate, APPLE_SOC_GATE_LOOK *Look,
+                         APPLE_SOC_GATE_HVC Hvc, APPLE_SOC_GATE_WAKE_HVC Wake, void *Context,
+                         uint64_t *Raw)
+{
+    uint64_t gen = AppleSocSleepGateGenerationWith(Gate, Hvc, Context);
+
+    *Raw = 0;
+    Inc32(&Look->Looks);
+    if ((gen & APPLE_SOC_SLEEP_GEN_VALID) == 0 ||
+        __atomic_exchange_n(&Look->Generation, gen, __ATOMIC_SEQ_CST) == gen)
+        return 0;
+    Inc32(&Look->Sleeps);
+    APPLE_SOC_GATE_STORE64(&Gate->WakeRecord, Wake(Context, Raw));
+    APPLE_SOC_GATE_STORE64(&Gate->WakeGeneration, gen);
+    return 1;
+}
