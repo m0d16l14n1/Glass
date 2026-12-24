@@ -3880,7 +3880,52 @@ AppleNvmeGateOpen(VOID)
             AppleNvmeMember.Gate != NULL ? "bound" : "not yet published");
 }
 
-/* P1-P9. TRUE: parked and voted. FALSE: park refused (controller left intact on early refusal). */
+/*
+ * R2, P10: RTKit, SART and the DMA pool stand; the controller start resets the controller. A
+ * controller that does not come back gets the full stop and start, without the ps_ans2 reset.
+ */
+static BOOLEAN
+RestartControllerInPlace(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    static const struct ntasi_ans_controller_ops controllerOps = {
+        .read32 = NvmeRead32,
+        .write32 = NvmeWrite32,
+        .dma_read_barrier = DmaBarrier,
+        .dma_write_barrier = DmaBarrier,
+        .service = NvmeService,
+        .synchronize = NULL,
+    };
+    BOOLEAN started;
+    int status;
+
+    status = ntasi_ans_controller_start_variant(
+                 &Adapter->Controller, &controllerOps, Adapter->NvmeHw,
+                 Adapter, Adapter->NvmeHw->max_queue_depth,
+                 APPLE_NVME_POLL_LIMIT, &Adapter->AdminMemory,
+                 &Adapter->IoMemory);
+    ANS_LOG("SoC sleep: controller restart in place, start=%d\n", status);
+    if (status != NTASI_ANS_CONTROLLER_OK) {
+        (void)StopHardware(Adapter);
+        Adapter->SleepForbidReset = TRUE;
+        started = StartHardware(Adapter);
+        Adapter->SleepForbidReset = FALSE;
+        return started;
+    }
+    Adapter->Controller.ops.synchronize = NvmeSynchronize;
+    InterlockedExchange(&Adapter->AsyncInFlightCount, 0);
+    InterlockedExchange(&Adapter->AsyncCompHead, 0);
+    InterlockedExchange(&Adapter->AsyncCompTail, 0);
+    InterlockedExchange(&Adapter->AsyncCompDraining, 0);
+    Adapter->AsyncFreeMask = (Adapter->AsyncSlotCount >= 64u) ?
+                             -1LL : ((1LL << Adapter->AsyncSlotCount) - 1LL);
+    KeMemoryBarrier();
+    InterlockedExchange(&Adapter->AsyncIoActive, 1);
+    return TRUE;
+}
+
+/* P1-P10. TRUE: parked and voted. FALSE: park refused, the controller still (or again) up. */
 static BOOLEAN
 ParkForSocSleep(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter
@@ -3914,6 +3959,10 @@ ParkForSocSleep(
         ANS_LOG("SoC sleep: park refused %d cc=%08lx csts=%08lx polls=%lu\n",
                 status, (ULONG)Adapter->Sleep.cc, (ULONG)Adapter->Sleep.csts,
                 (ULONG)Adapter->Sleep.polls);
+        if (ntasi_ans_sleep_needs_restart(&Adapter->Sleep, &Adapter->Controller)) {
+            Adapter->HardwareReady = FALSE;
+            Adapter->HardwareReady = RestartControllerInPlace(Adapter); /* P10 */
+        }
         return FALSE;
     }
     Adapter->HardwareReady = FALSE;
@@ -3963,14 +4012,6 @@ ReturnFromSocSleep(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter
     )
 {
-    static const struct ntasi_ans_controller_ops controllerOps = {
-        .read32 = NvmeRead32,
-        .write32 = NvmeWrite32,
-        .dma_read_barrier = DmaBarrier,
-        .dma_write_barrier = DmaBarrier,
-        .service = NvmeService,
-        .synchronize = NULL,
-    };
     enum ntasi_ans_sleep_path path = NTASI_ANS_SLEEP_PATH_NONE;
     BOOLEAN started;
     int status;
@@ -4007,30 +4048,7 @@ ReturnFromSocSleep(
         return started;
     }
 
-    /* R2: RTKit, SART and the DMA pool stand; the controller start resets the controller. */
-    status = ntasi_ans_controller_start_variant(
-                 &Adapter->Controller, &controllerOps, Adapter->NvmeHw,
-                 Adapter, Adapter->NvmeHw->max_queue_depth,
-                 APPLE_NVME_POLL_LIMIT, &Adapter->AdminMemory,
-                 &Adapter->IoMemory);
-    ANS_LOG("SoC sleep: return CONTROLLER, start=%d\n", status);
-    if (status != NTASI_ANS_CONTROLLER_OK) {
-        (void)StopHardware(Adapter);
-        Adapter->SleepForbidReset = TRUE;
-        started = StartHardware(Adapter);
-        Adapter->SleepForbidReset = FALSE;
-        return started;
-    }
-    Adapter->Controller.ops.synchronize = NvmeSynchronize;
-    InterlockedExchange(&Adapter->AsyncInFlightCount, 0);
-    InterlockedExchange(&Adapter->AsyncCompHead, 0);
-    InterlockedExchange(&Adapter->AsyncCompTail, 0);
-    InterlockedExchange(&Adapter->AsyncCompDraining, 0);
-    Adapter->AsyncFreeMask = (Adapter->AsyncSlotCount >= 64u) ?
-                             -1LL : ((1LL << Adapter->AsyncSlotCount) - 1LL);
-    KeMemoryBarrier();
-    InterlockedExchange(&Adapter->AsyncIoActive, 1);
-    return TRUE;
+    return RestartControllerInPlace(Adapter); /* R2 */
 }
 
 static BOOLEAN
@@ -6511,6 +6529,7 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             return TRUE;
         }
 
+        ntasi_ans_sleep_expect_stop(&adapter->Sleep, false); /* R9 */
         if (power->DevicePowerState == StorPowerDeviceD0) {
             if (adapter->SleepParked && adapter->DumpMode == 0)
                 adapter->HardwareReady = ReturnFromSocSleep(adapter);
@@ -6539,6 +6558,8 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                         LeaveSocSleepPark(adapter); /* R8 */
                         ok = StopHardware(adapter);
                     }
+                } else {
+                    ntasi_ans_sleep_expect_stop(&adapter->Sleep, true); /* P9, R9 */
                 }
             } else if (adapter->HardwareReady) {
                 enum ntasi_apple_nvme_power_down_action downAction =
@@ -6558,6 +6579,13 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                             adapter->Controller.enabled)
                             InterlockedExchange(&adapter->AsyncIoActive, 1);
                     }
+                    /* R9: the stop that follows keeps the park, or the role that stayed up. A
+                     * failed adapter takes the full stop: the D0 after it starts it again. */
+                    ntasi_ans_sleep_expect_stop(
+                        &adapter->Sleep,
+                        adapter->SleepParked ||
+                            (adapter->HardwareReady && !adapter->Fatal &&
+                             !adapter->Stopping));
                 } else if (downAction == NTASI_APPLE_NVME_POWER_DOWN_HIBERNATE_QUIESCE) {
                     ok = QuiesceForHibernate(adapter);
                 } else {
@@ -6588,6 +6616,8 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             else
                 pnp->SrbStatus = SRB_STATUS_SUCCESS;
         } else {
+            /* A stop or removal of the adapter: the stop after it is a real one (R8). */
+            ntasi_ans_sleep_expect_stop(&adapter->Sleep, false);
             pnp->SrbStatus = SRB_STATUS_SUCCESS;
         }
         CompleteRequest(adapter, Srb);
@@ -6620,7 +6650,9 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         return TRUE;
     }
     if (!adapter->HardwareReady || adapter->Fatal) {
-        Srb->SrbStatus = SRB_STATUS_NO_HBA;
+        /* A park is not a missing disk: StorPort sends the request again after the D0. */
+        Srb->SrbStatus = (adapter->SleepParked && !adapter->Fatal) ?
+                             SRB_STATUS_BUSY : SRB_STATUS_NO_HBA;
         CompleteRequest(adapter, Srb);
         return TRUE;
     }
@@ -6802,6 +6834,12 @@ AppleNvmeHwAdapterControl(
                     "RTKit/ASC/SART\n");
             return ScsiAdapterControlSuccess;
         }
+        if (ntasi_ans_sleep_take_stop(&adapter->Sleep)) {
+            ANS_LOG("ScsiStopAdapter: runtime power-down; keeping parked=%u ready=%u\n",
+                    (unsigned)adapter->SleepParked,
+                    (unsigned)adapter->HardwareReady);
+            return ScsiAdapterControlSuccess; /* R9 */
+        }
         ANS_LOG("adapter control: stop (parked=%u ready=%u)\n",
                 (unsigned)adapter->SleepParked, (unsigned)adapter->HardwareReady);
         LeaveSocSleepPark(adapter); /* R8 */
@@ -6875,7 +6913,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * image (service/registry/signature problem), which is a completely
      * different investigation from the driver failing to bind.
      */
-    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.3.0\n",
+    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.4.0\n",
             APPLE_NVME_BUILD_POLICY);
     /*
      * Keep the service key path for the telemetry publisher's fallback. One

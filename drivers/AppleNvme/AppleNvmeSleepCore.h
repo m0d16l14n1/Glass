@@ -32,6 +32,9 @@
  *  P8. A message waits in the mailbox when the vote goes: Aura refuses BUSY at every try. The
  *      park services RTKit once more after SHST and refuses BUSY itself.
  *  P9. A second park while parked: nothing written, the first park's report stays.
+ *  P10. A refusal after the shutdown notification (P3, P4, P7, P8): the firmware may be fine but
+ *      the controller has no queues left, and I/O sent to it never ends. The caller asks
+ *      ntasi_ans_sleep_needs_restart and starts the controller again before it takes I/O.
  *  Any refusal leaves the role up: the caller votes only on PARK_OK.
  *
  * Return (the device resume), after AppleSocSleepMemberStarting has revoked the allowance:
@@ -52,6 +55,13 @@
  *      the same reason as R6.
  *  R8. A full stop (shutdown, hibernation, adapter stop, bus reset) while parked: the caller
  *      revokes first (Starting) and drops the park (ntasi_ans_sleep_forget), then stops in full.
+ *  R9. The adapter stop StorPort sends right after the power-down that parked: it belongs to that
+ *      power-down, and a full stop there ends the park and its vote at once, so no SoC sleep is
+ *      ever allowed and every idle period costs a full stop and a cold start of the firmware.
+ *      Linux keeps the RTKit session for every sleep that is not a power-off. The first stop
+ *      after a runtime power-down keeps what that power-down left (the park, or a role that
+ *      stayed up after a refusal); the next one is a real stop (R8). Any other power request, a
+ *      return and a dropped park end the expectation, so it cannot swallow a later stop.
  *
  * No function here blocks beyond its poll budget, allocates, or touches pageable memory.
  */
@@ -86,6 +96,7 @@ struct ntasi_ans_sleep_ops {
 
 struct ntasi_ans_sleep {
     bool parked;
+    bool stop_due;      /* R9: the stop of a runtime power-down has not come yet */
     int last_park;      /* the last park's result */
     uint32_t cc;        /* CC and CSTS after the park */
     uint32_t csts;
@@ -119,5 +130,18 @@ int ntasi_ans_sleep_return(struct ntasi_ans_sleep *sleep,
 
 /* R8: drops a park without a return. */
 void ntasi_ans_sleep_forget(struct ntasi_ans_sleep *sleep);
+
+/* P10: after a refused park, whether the controller must be started again before any I/O. */
+bool ntasi_ans_sleep_needs_restart(const struct ntasi_ans_sleep *sleep,
+                                   const struct ntasi_ans_controller *controller);
+
+/*
+ * R9: every adapter power request says whether it was a runtime power-down whose result the
+ * adapter stop after it must keep.
+ */
+void ntasi_ans_sleep_expect_stop(struct ntasi_ans_sleep *sleep, bool expected);
+
+/* R9: an adapter stop. True once per expected stop: keep the state. False: stop in full. */
+bool ntasi_ans_sleep_take_stop(struct ntasi_ans_sleep *sleep);
 
 #endif

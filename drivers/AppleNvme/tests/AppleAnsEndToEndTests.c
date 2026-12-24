@@ -1196,6 +1196,101 @@ static void test_sleep_refusals(const uint8_t *written, size_t size)
     stop_stack(fixture);
 }
 
+static void restart_controller(struct fixture *fixture)
+{
+    struct ntasi_ans_queue_memory admin;
+    struct ntasi_ans_queue_memory io;
+
+    queue_memory(fixture, &admin, &io);
+    check(ntasi_ans_controller_start_variant(
+              &fixture->controller, &g_ans_ops, fixture->ans_hw, fixture,
+              fixture->ans_hw->max_queue_depth, 64, &admin, &io) == 0,
+          "P10: the controller starts again in place");
+}
+
+/* StorPort's order for a runtime power-down: the power request, the adapter stop, the D0. */
+static void test_sleep_adapter_stop(const uint8_t *written, size_t size)
+{
+    struct fixture *fixture = &g_fixture;
+    unsigned int boots, cc_writes, cycle;
+
+    sleep_fixture(fixture, written, size);
+    boots = fixture->boots;
+    check(!ntasi_ans_sleep_take_stop(&fixture->sleep),
+          "R9: a stop without a runtime power-down is a real one");
+    for (cycle = 0; cycle < 3; ++cycle) {
+        check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+        ntasi_ans_sleep_expect_stop(&fixture->sleep, true);
+        cc_writes = fixture->cc_writes;
+        check(ntasi_ans_sleep_take_stop(&fixture->sleep) &&
+                  fixture->sleep.parked && fixture->cc_writes == cc_writes,
+              "R9: the stop of the power-down keeps the park and writes nothing");
+        check_aura_accepts(fixture);
+        come_back(fixture, NTASI_ANS_SLEEP_PATH_CONTROLLER);
+        check(fixture->boots == boots,
+              "R9: an idle period costs no firmware start");
+        read_back(fixture, written, size, "data reads back after an idle period");
+    }
+
+    /* The next stop is a real one: the caller drops the park and stops in full (R8). */
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    ntasi_ans_sleep_expect_stop(&fixture->sleep, true);
+    check(ntasi_ans_sleep_take_stop(&fixture->sleep) &&
+              !ntasi_ans_sleep_take_stop(&fixture->sleep),
+          "R9: one stop per power-down");
+
+    /* What ends the expectation when the stop never came. */
+    ntasi_ans_sleep_expect_stop(&fixture->sleep, true);
+    come_back(fixture, NTASI_ANS_SLEEP_PATH_CONTROLLER);
+    check(!ntasi_ans_sleep_take_stop(&fixture->sleep),
+          "R9: a return ends the expectation");
+    check(park(fixture) == NTASI_ANS_SLEEP_OK, "the park succeeds");
+    ntasi_ans_sleep_expect_stop(&fixture->sleep, true);
+    ntasi_ans_sleep_expect_stop(&fixture->sleep, false);
+    check(!ntasi_ans_sleep_take_stop(&fixture->sleep),
+          "R9: another power request ends the expectation");
+    ntasi_ans_sleep_expect_stop(&fixture->sleep, true);
+    ntasi_ans_sleep_forget(&fixture->sleep);
+    check(!ntasi_ans_sleep_take_stop(&fixture->sleep),
+          "R9: a dropped park ends the expectation");
+    stop_stack(fixture);
+}
+
+static void test_sleep_late_refusal(const uint8_t *written, size_t size)
+{
+    struct fixture *fixture = &g_fixture;
+    unsigned int boots;
+
+    /* Refused before the shutdown: nothing was written, the queues stand. */
+    sleep_fixture(fixture, written, size);
+    boots = fixture->boots;
+    fixture->cpu_control &= ~NTASI_ASC_CPU_CONTROL_START;
+    check(park(fixture) == NTASI_ANS_SLEEP_ERR_NOT_RUNNING &&
+              !ntasi_ans_sleep_needs_restart(&fixture->sleep, &fixture->controller),
+          "P10: an early refusal leaves the controller as it was");
+    fixture->cpu_control |= NTASI_ASC_CPU_CONTROL_START;
+    read_back(fixture, written, size, "data reads back after an early refusal");
+
+    /* Refused after it: no queues until the controller starts again. */
+    fixture->mailbox_stuck = true;
+    check(park(fixture) == NTASI_ANS_SLEEP_ERR_BUSY &&
+              ntasi_ans_sleep_needs_restart(&fixture->sleep, &fixture->controller),
+          "P10: a late refusal asks for a controller start");
+    fixture->mailbox_stuck = false;
+    restart_controller(fixture);
+    check(!ntasi_ans_sleep_needs_restart(&fixture->sleep, &fixture->controller) &&
+              fixture->boots == boots,
+          "P10: the restart needs no firmware start");
+    read_back(fixture, written, size, "data reads back after a late refusal");
+
+    /* A park that stands needs nothing. */
+    check(park(fixture) == NTASI_ANS_SLEEP_OK &&
+              !ntasi_ans_sleep_needs_restart(&fixture->sleep, &fixture->controller),
+          "P10: a park is not a refusal");
+    come_back(fixture, NTASI_ANS_SLEEP_PATH_CONTROLLER);
+    stop_stack(fixture);
+}
+
 static void test_soc_sleep(void)
 {
     uint8_t written[2u * DISK_BLOCK_SIZE];
@@ -1208,6 +1303,8 @@ static void test_soc_sleep(void)
     test_sleep_power_kept(written, sizeof(written));
     test_sleep_sart_conflict(written, sizeof(written));
     test_sleep_refusals(written, sizeof(written));
+    test_sleep_adapter_stop(written, sizeof(written));
+    test_sleep_late_refusal(written, sizeof(written));
     puts("apple-ans-e2e: SoC sleep park and return passed");
 }
 

@@ -107,6 +107,7 @@ int ntasi_ans_sleep_return(struct ntasi_ans_sleep *sleep,
     if (!sleep->parked)
         return NTASI_ANS_SLEEP_ERR_NOT_PARKED; /* R1 */
 
+    sleep->stop_due = false; /* R9 */
     sleep->replayed = 0;
     if (ops->cpu_running(opaque)) {
         /* R2: Aura never stopped ANS; the controller start resets it. */
@@ -131,6 +132,30 @@ int ntasi_ans_sleep_return(struct ntasi_ans_sleep *sleep,
 
 void ntasi_ans_sleep_forget(struct ntasi_ans_sleep *sleep)
 {
+    if (sleep == NULL)
+        return;
+    sleep->parked = false;
+    sleep->stop_due = false; /* R9 */
+}
+
+bool ntasi_ans_sleep_needs_restart(const struct ntasi_ans_sleep *sleep,
+                                   const struct ntasi_ans_controller *controller)
+{
+    return sleep != NULL && controller != NULL && !sleep->parked &&
+           controller->enabled && !controller->io_queues_created;
+}
+
+void ntasi_ans_sleep_expect_stop(struct ntasi_ans_sleep *sleep, bool expected)
+{
     if (sleep != NULL)
-        sleep->parked = false;
+        sleep->stop_due = expected;
+}
+
+bool ntasi_ans_sleep_take_stop(struct ntasi_ans_sleep *sleep)
+{
+    bool due = sleep != NULL && sleep->stop_due;
+
+    if (due)
+        sleep->stop_due = false;
+    return due;
 }
