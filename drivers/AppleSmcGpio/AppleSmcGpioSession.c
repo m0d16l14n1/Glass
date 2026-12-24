@@ -40,6 +40,7 @@
 #define OSLOG_TYPE_SHIFT 56u
 #define OSLOG_TYPE_MASK (UINT64_C(0xff) << OSLOG_TYPE_SHIFT)
 #define OSLOG_BUFFER_REQUEST 1u
+#define OSLOG_LOG 2u
 #define OSLOG_SIZE_SHIFT 36u
 #define OSLOG_SIZE_MASK (UINT64_C(0xfffff) << OSLOG_SIZE_SHIFT)
 #define OSLOG_IOVA_MASK ((UINT64_C(1) << 36) - 1u)
@@ -232,9 +233,17 @@ int ntasi_smc_session_service(struct ntasi_smc_session *session)
     case NTASI_RTKIT_EP_DEBUG:
         return NTASI_SMC_SESSION_OK;
     case NTASI_RTKIT_EP_OSLOG:
-        if (((message.payload & OSLOG_TYPE_MASK) >> OSLOG_TYPE_SHIFT) ==
-            OSLOG_BUFFER_REQUEST)
+        type = (message.payload & OSLOG_TYPE_MASK) >> OSLOG_TYPE_SHIFT;
+        if (type == OSLOG_BUFFER_REQUEST)
             return handle_buffer_request(session, &message);
+        /*
+         * The count of the firmware's log writes. It holds the next one until
+         * this is echoed, and with one outstanding takes no AP power notice:
+         * the SoC could not sleep (Linux's apple_rtkit_oslog_rx).
+         */
+        if (type == OSLOG_LOG)
+            return send_message(session, (uint8_t)message.endpoint,
+                                message.payload);
         return NTASI_SMC_SESSION_OK;
     case TRACEKIT_ENDPOINT:
         return NTASI_SMC_SESSION_OK;

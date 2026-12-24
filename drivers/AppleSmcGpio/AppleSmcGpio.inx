@@ -78,7 +78,9 @@ Provider = %ProviderName%
 ;   apple,smc-low-gpio, J514s); absent or anything else keeps "gP%02x".
 ; 0.7.9.0: the SMC role in the SoC sleep gate; it binds only when Aura accepts the
 ;   SMC buffer (AURASTBY op 7, winsleep=5), so the thermal poll keeps its cadence otherwise.
-DriverVer = 12/21/2026,0.7.11.0
+; 0.7.12.0: the firmware's OSLog write count is echoed, as in Linux; one left
+;   unanswered keeps the SMC from going idle for a SoC sleep.
+DriverVer = 12/25/2026,0.7.12.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 
