@@ -317,6 +317,75 @@ AppleSmcButtonsDisplayStateCallback(
     return STATUS_SUCCESS;
 }
 
+/* At or below DISPATCH_LEVEL, on two CPUs at once if it comes to that. */
+static VOID
+AppleSmcButtonsGateCallback(
+    PVOID CallbackContext,
+    PVOID Argument1,
+    PVOID Argument2
+    )
+{
+    PAPPLE_SMC_BUTTONS_CONTEXT context = (PAPPLE_SMC_BUTTONS_CONTEXT)CallbackContext;
+    APPLE_SOC_SLEEP_GATE *gate = (APPLE_SOC_SLEEP_GATE *)Argument2;
+
+    if (Argument1 == APPLE_SOC_SLEEP_GATE_LOOK) {
+        KeSetEvent(&context->PollWake, IO_NO_INCREMENT, FALSE);
+    } else if ((Argument1 == APPLE_SOC_SLEEP_GATE_ANNOUNCE ||
+                Argument1 == APPLE_SOC_SLEEP_GATE_QUERY) &&
+               gate != NULL && gate->Version == APPLE_SOC_SLEEP_GATE_VERSION) {
+        (VOID)APPLE_SOC_GATE_CASPTR(&context->Gate, gate);
+    }
+}
+
+/* Without a gate the thread keeps its timer, as before. */
+static VOID
+AppleSmcButtonsGateOpen(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    APPLE_SOC_SLEEP_GATE *gate = NULL;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name;
+
+    if (Context->GateObject != NULL)
+        return;
+    RtlInitUnicodeString(&name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+    /* As the sleep driver opens it: whichever comes first creates it. */
+    InitializeObjectAttributes(&oa, &name,
+                               OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&Context->GateObject, &oa, TRUE, TRUE))) {
+        Context->GateObject = NULL;
+        return;
+    }
+    Context->GateRegistration = ExRegisterCallback(Context->GateObject,
+                                                   AppleSmcButtonsGateCallback, Context);
+    if (Context->GateRegistration == NULL) {
+        ObDereferenceObject(Context->GateObject);
+        Context->GateObject = NULL;
+        return;
+    }
+    ExNotifyCallback(Context->GateObject, APPLE_SOC_SLEEP_GATE_HELLO, &gate);
+    if (gate != NULL)
+        AppleSmcButtonsGateCallback(Context, APPLE_SOC_SLEEP_GATE_ANNOUNCE, gate);
+}
+
+/* ExUnregisterCallback waits for a callback that runs. */
+static VOID
+AppleSmcButtonsGateClose(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    if (Context->GateRegistration != NULL) {
+        ExUnregisterCallback(Context->GateRegistration);
+        Context->GateRegistration = NULL;
+    }
+    if (Context->GateObject != NULL) {
+        ObDereferenceObject(Context->GateObject);
+        Context->GateObject = NULL;
+    }
+}
+
 NTSTATUS
 AppleSmcButtonsEvtPrepareHardware(
     WDFDEVICE Device,
@@ -354,6 +423,7 @@ AppleSmcButtonsEvtPrepareHardware(
             context->DisplayStateHandle = NULL;
         }
     }
+    AppleSmcButtonsGateOpen(context);
     return STATUS_SUCCESS;
 }
 
@@ -463,7 +533,9 @@ AppleSmcButtonsEvtSelfManagedIoCleanup(
         PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
         context->DisplayStateHandle = NULL;
     }
+    /* First the thread, which may rest on the gate's word; its stop event ends any wait. */
     AppleSmcButtonsStopPolling(context);
+    AppleSmcButtonsGateClose(context);
     AppleSmcButtonsDeleteVhf(context);
     AppleSmcButtonsLinkClose(&context->Link);
 }

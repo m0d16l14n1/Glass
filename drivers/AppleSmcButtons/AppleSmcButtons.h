@@ -45,10 +45,13 @@
  * <initguid.h> is in scope (DECLSPEC_SELECTANY folds the two TUs that include
  * this header). */
 #include "AppleSmcButtonsLink.h"
+#include "../../include/AppleSocSleepGate.h"
 
 /* Poll cadence.  A human power-button press lasts far longer than this, so a
  * 60 ms poll catches every deliberate press while keeping the SMC command rate
- * negligible. */
+ * negligible.  With the display off, a timer this short would keep the SoC from
+ * ever sleeping: while the sleep driver says when to look (AppleSocSleepGate.h,
+ * 25 to 28), the thread waits for that and has no timer. */
 #define APPLE_SMC_BUTTONS_POLL_INTERVAL_MS 60u
 #define APPLE_SMC_BUTTONS_POLL_DISPLAY_OFF_MS 250u
 
@@ -120,6 +123,15 @@ typedef struct _APPLE_SMC_BUTTONS_CONTEXT {
     BOOLEAN PollRunning;
     volatile LONG DisplayOff;
     PVOID DisplayStateHandle;
+
+    /* The SoC sleep gate: Gate is set once and stays valid (the sleep driver never
+     * unloads); the rest belongs to the poll thread. */
+    PCALLBACK_OBJECT GateObject;
+    PVOID GateRegistration;
+    APPLE_SOC_SLEEP_GATE *volatile Gate;
+    uint64_t WakeSeen;
+    struct ntasi_smcbtn_wake Wake;
+    UINT32 WakePresses;
 
     /*
      * PowerButtonMode (driver parameter, default 0): 0 = a press is a Windows
