@@ -10,7 +10,8 @@ Provider = %ProviderName%
 ; DriverVer with changed bytes is a live trap here -- AppleDart shipped
 ; 0.4.0.0 twice with different .sys and dism kept the old image -- so the
 ; stamp moves whenever the payload does.
-DriverVer = 08/01/2026,0.2.0.0
+; 0.2.2.0 (12/25/2026): the receive poll rests while the display is off.
+DriverVer = 12/25/2026,0.2.2.0
 CatalogFile = AppleSerial.cat
 PnpLockdown = 1
 
