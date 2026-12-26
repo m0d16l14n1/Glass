@@ -4560,13 +4560,15 @@ typedef struct _AGXW_ADAPTER {
      * tail; all earlier crash-forensics offsets remain frozen). */
     volatile LONG ResetEngineCount;
     volatile LONG ResetEngineSuccessCount;
-    volatile LONG64 PagingContig2mPromotions;
-    volatile LONG64 PagingContig2mSplits;
     volatile LONG DisplayLastSwapDuration;
     volatile LONG64 DisplayNonZeroDurationCount;
     BOOLEAN RuntimePmEnabled;
     volatile LONG EnginePowerFState;
     volatile LONG RuntimePmFStateTransitions;
+    /* Non-primary, non-explicit, CPU-visible shadow counts split by cache class
+     * (DeviceLock, appended at tail; all earlier crash-forensics offsets frozen). */
+    ULONG NonPrimaryCpuVisibleWbShadowCount;
+    ULONG NonPrimaryCpuVisibleWcShadowCount;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
@@ -5581,6 +5583,24 @@ static __forceinline VOID AgxwCleanDcachePoc(const VOID *Ptr, SIZE_T Len)
     UNREFERENCED_PARAMETER(Len);
 #endif
 }
+static __forceinline VOID AgxwCleanInvalDcachePoc(const VOID *Ptr, SIZE_T Len)
+{
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if (Ptr != NULL && Len != 0u) {
+        uintptr_t addr = (uintptr_t)Ptr & ~(uintptr_t)63u;
+        uintptr_t end = (uintptr_t)Ptr + Len;
+        __dsb(_ARM64_BARRIER_ISHST);
+        while (addr < end) {
+            __asm__ __volatile__("dc civac, %0" :: "r"(addr) : "memory");
+            addr += 64u;
+        }
+        __dsb(_ARM64_BARRIER_SY);
+    }
+#else
+    UNREFERENCED_PARAMETER(Ptr);
+    UNREFERENCED_PARAMETER(Len);
+#endif
+}
 static __forceinline BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter)
 {
     return Adapter != NULL && Adapter->G17Session != NULL &&
@@ -5750,6 +5770,7 @@ BOOLEAN AgxwG17RenderQueryFailureWriteDue(PAGXW_ADAPTER Adapter, BOOLEAN FirstPa
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderFlushAsidLocked(PAGXW_ADAPTER Adapter, uint32_t Context);
 VOID AgxwG17RenderNotePteChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
+VOID AgxwG17RenderNoteVmUatMutationLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
 uint64_t AgxwG17RenderVmUatGenLocked(PAGXW_ADAPTER Adapter, ULONG VmId);
 VOID AgxwG17RenderFlushTlbForRootLocked(PAGXW_ADAPTER Adapter, HANDLE Process,
                                         uint64_t RootPhysical);
@@ -6266,7 +6287,7 @@ VOID AgxwCaptureFaultShadowMetaLocked(
 NTSTATUS AgxwSyncAllCpuAuthShadowsForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint32_t VmId,
-    _In_ BOOLEAN SyncExplicit);
+    _In_ uint32_t SyncFlags);
 NTSTATUS AgxwSyncExplicitSubmitReadRangesForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint32_t VmId,
@@ -6879,13 +6900,6 @@ NTSTATUS AgxwCreatePeriodicFrameNotification(
     _Inout_ DXGKARG_CREATEPERIODICFRAMENOTIFICATION *Args);
 NTSTATUS AgxwDestroyPeriodicFrameNotification(
     _In_ CONST DXGKARG_DESTROYPERIODICFRAMENOTIFICATION *Args);
-NTSTATUS AgxwDisplayCreatePeriodicFrameNotification(
-    _Inout_ DXGKARG_CREATEPERIODICFRAMENOTIFICATION *Args);
-NTSTATUS AgxwDisplayDestroyPeriodicFrameNotification(
-    _In_ CONST DXGKARG_DESTROYPERIODICFRAMENOTIFICATION *Args);
-VOID AgxwDisplaySetPeriodicNotificationsPaused(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ BOOLEAN Paused);
 #endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
 
 /* AppleAgxWddmRender.c -- UTM-style classic command-to-DMA translation.
@@ -7261,7 +7275,11 @@ NTSTATUS AgxwQueueEnsureTvbForRenderLocked(
     uint32_t ContextId,
     uint32_t QueueGeneration,
     uint32_t RequiredBlocks,
-    _Out_ BOOLEAN *Grew);
+    _Out_ BOOLEAN *NeedInitBuffer);
+VOID AgxwQueueInitBufferSubmittedLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    uint32_t ContextId,
+    uint32_t QueueGeneration);
 NTSTATUS AgxwQueueSceneBeginLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     uint32_t ContextId,

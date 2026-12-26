@@ -3453,15 +3453,36 @@ Provider    = %ProviderString%
 ; PASSIVE DCP completions with P-core pinned VSync thread and zero-tolerance
 ; active completion polling, and implement WDDM 2.2 periodic frame
 ; notifications phase-locked to hardware VBlank.
-; 0.1.981.0: Glass Wave G3 + G6 GPU KMD core -- multi-context hardware TTBAT
-; LRU slot pool across G13-G18, event-driven unlocked idle/paging waits,
-; per-engine TDR + DMA-buffer preemption caps, 50% RAM UMA DedicatedVideoMemory
-; cap uplift, ARM64 2 MiB PTE_CONT contiguous large pages with BBM split,
-; cold-compute targeted cache clean replacing all-core IPI, unified G13-G18 GPU
-; P-state thermal capping, and VRR telemetry + opt-in WDDM PoFx runtime PM.
-; 0.1.982.0: Modern Standby SoC sleep gate participation (GpuSocSleep) and
+; 0.1.982.0: Glass Wave G3 + G6 GPU KMD core -- event-driven unlocked idle and
+; paging waits, per-engine TDR + DMA-buffer preemption caps, 50% RAM UMA
+; DedicatedVideoMemory cap uplift (up to 32 GiB), cold-compute targeted cache
+; clean replacing all-core IPI, unified G13-G18 GPU P-state thermal capping,
+; 32-bit WoW64 Vulkan ICD manifest, and VRR telemetry + opt-in WDDM PoFx
+; runtime PM.
+; 0.1.984.0: gate direct WB clean in AgxwPrimaryWritesAcquireLocked on
+; !AgxwSkipDirectFlush(Adapter) so hardware IO-coherent GPUs skip redundant
+; DC CVAC storms; restore single-interrupt VSync/MPO2 separation, truthful
+; VSync-only MPO caps (MaxQueuedMultiPlaneOverlayFlipVSync = 1,
+; SupportMultiPlaneOverlayImmediateFlip = FALSE, STATUS_NOT_SUPPORTED periodic
+; notifications), and Windows 7 FIFO scheduling (PreemptionAware = 0,
+; SupportPerEngineTDR = FALSE) with AGX3-aware AgxwQueryEngineStatus so heavy
+; 3D + DWM VSync workloads stay locked at 120 Hz.
+; 0.1.985.0: support multi-root (up to 4) and 256-mid DriverPdeSnap so G15C
+; driver objects across root[1]+root[7] keep ObjectsVerified and fast handoffs
+; intact; fix AgxwG17RenderHasLiveShadowSlabs to check bound non-primary shadow
+; pages and ShadowLive instead of idle UmaSlabsLive; add per-VM
+; DirectRangeUatGen so UpdatePageTable in one process does not wipe another
+; VM's DirectReadRangeCache or AcquiredUatGeneration; and gate
+; UmaPrewarmThreadProc on actually in-use UMA slabs plus an idle-trim latch to
+; stop the 192 MiB allocate/trim thrash loop.
+; 0.1.986.0: grow the TVB in 16 MiB MDL-safe steps and track BufferInitPending
+; until a submission carrying an InitBuffer is published.
+; 0.1.987.0: clean and invalidate MmCached shadow slabs to PoC via explicit
+; dc civac on zero, lease, commit, readback, and MemoryCdd paths while keeping
+; clean-only dc cvac on the hot CPU->GPU shadow copy-in path.
+; 0.1.988.0: Modern Standby SoC sleep gate participation (GpuSocSleep) and
 ; in-place T8142 GPU reset/render recovery across S2R.
-DriverVer   = 12/26/2026,0.1.982.0
+DriverVer   = 12/26/2026,0.1.988.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

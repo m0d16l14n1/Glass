@@ -185,7 +185,6 @@ _Static_assert((AGXW_G17R_MAX_INFLIGHT & (AGXW_G17R_MAX_INFLIGHT - 1u)) == 0u &&
 
 typedef struct _AGXW_G17R_VM {
     uint32_t Context; /* TTBAT slot 5..62, 0 = none */
-    INT TtbatPoolIdx; /* G3.1: index into St->TtbatPool[0..TtbatPoolSize-1], -1 = not resident */
     BOOLEAN Assigned;
     BOOLEAN Destroying; /* G3.2a: rejects concurrent submits while WaitIdle drops DeviceLock */
     BOOLEAN Published;
@@ -247,15 +246,25 @@ typedef struct _AGXW_G17R_VM {
     /* 0.51.0.0: per-VM PTE-change vs TLB-flush sequence numbers (DeviceLock). */
     ULONGLONG LastPteChangeSeq;
     ULONGLONG LastTlbFlushSeq;
-    /* Snapshot of root/mid PDEs covering [AGXW_J813_DRIVER_START, END) when
-     * ObjectsVerified was proven TRUE, so client-surface L1/L2 PDE updates
-     * outside the driver VA subtree verify in O(1) without walking 5k+ leaves. */
+    /* Per-VM UAT mutation generation for DirectReadRangeCache /
+     * AcquiredUatGeneration validation (kept independent of LastPteChangeSeq
+     * so 0->valid maps do not trigger spurious TLB flushes). */
+    uint64_t DirectRangeUatGen;
+    /* Snapshot of root/mid PDEs covering every driver object (and its guard
+     * pages) when ObjectsVerified was proven TRUE, so client-surface L1/L2
+     * PDE updates outside the driver VA subtrees verify in O(1) without
+     * walking 5k+ leaves. */
+#define AGXW_G17R_DRIVER_PDE_MAX_ROOTS 4u
+#define AGXW_G17R_DRIVER_PDE_MAX_MIDS 256u
     BOOLEAN DriverPdeSnapValid;
+    uint32_t DriverRootCount;
     uint32_t DriverMidCount;
     uint64_t DriverRootPa;
-    uint64_t DriverRootPde;
-    uint16_t DriverMidIdx[64];
-    uint64_t DriverMidPde[64];
+    uint16_t DriverRootIdx[AGXW_G17R_DRIVER_PDE_MAX_ROOTS];
+    uint64_t DriverRootPde[AGXW_G17R_DRIVER_PDE_MAX_ROOTS];
+    uint8_t DriverMidRootSlot[AGXW_G17R_DRIVER_PDE_MAX_MIDS];
+    uint16_t DriverMidIdx[AGXW_G17R_DRIVER_PDE_MAX_MIDS];
+    uint64_t DriverMidPde[AGXW_G17R_DRIVER_PDE_MAX_MIDS];
 } AGXW_G17R_VM;
 
 #define AGXW_G17R_TABLE_HASH_SIZE 8192u
@@ -463,33 +472,13 @@ typedef struct _AGXW_G17R_STATE {
      * in this session; the refused opens' traces kept from replacing it. */
     BOOLEAN PublishedJobSeen;
     volatile LONG PersistRefusedKept;
-    /* Item 50 + G3.1 (multi-context hardware TTBAT LRU slot pool, DeviceLock):
-     * keeps up to 32 concurrent active client VMs (game + dwm + overlay/browser)
-     * resident in distinct hardware TTBAT slots (5..36) on G13-G18 backends that
-     * dynamically bind context_id per submit, eliminating TTBAT writes, handoff
-     * locks and TLBI ASIDE1OS on resident VM switches; M5 G17 keeps pool size 1
-     * (slot 5) because its SKSM channel config binds context once at job_open. */
-#define AGXW_TTBAT_POOL_FIRST_SLOT AGXW_VM_G17_FIRST_CONTEXT
-#define AGXW_TTBAT_POOL_MAX 32u
+    /* Item 50 (per-submit multi-process hand-off, DeviceLock): one shared
+     * TTBAT context slot (slot 5) and one shared render/compute job handed
+     * between live client VMs on submit using hardware-proven TLBI ASIDE1OS. */
     uint32_t SharedContext;  /* TTBAT slot 5 (0 in legacy stand-ins) */
-    ULONG ActiveSlot;        /* VM slot currently active on SharedJob, 0 = retracted */
-    uint64_t ActiveRoot;     /* root PA of ActiveSlot */
+    ULONG ActiveSlot;        /* VM slot currently published in hardware TTBAT, 0 = retracted */
+    uint64_t ActiveRoot;     /* root PA currently in hardware TTBAT[SharedContext] */
     BOOLEAN TtbatPublished;  /* hardware TTBAT[SharedContext] has been written at least once */
-    ULONG TtbatPoolSize;     /* 32 on G14v27/G15/G16X/G18, 1 on G17 M5 */
-    ULONGLONG TtbatLruSeq;   /* monotonic LRU touch sequence (DeviceLock) */
-    struct {
-        BOOLEAN Published;
-        BOOLEAN Resident;
-        uint32_t HwContext;
-        HANDLE Process;
-        uint64_t Root;
-        uint64_t Ttb[2];
-        ULONGLONG LastUsedSeq;
-        ULONGLONG LastTlbFlushSeq;
-    } TtbatPool[AGXW_TTBAT_POOL_MAX];
-    volatile LONG TtbatSwitches;     /* persisted as AgxwTtbatSwitches */
-    volatile LONG TtbatResidentHits; /* persisted as AgxwTtbatResidentHits */
-    volatile LONG TtbatEvictions;    /* persisted as AgxwTtbatEvictions */
     uint64_t EmptyRoot;      /* shared permanently-zeroed 16 KiB upper/retract root */
     PUCHAR EmptyRootCpu;
     struct agxw_g17_job *SharedJob;
@@ -1027,15 +1016,6 @@ static uint64_t AgxwG17rProfilePaLimit(const AGXW_G17R_STATE *St)
     if (profile != NULL && profile->uat.oas >= 36u && profile->uat.oas <= 48u)
         return UINT64_C(1) << profile->uat.oas;
     return UINT64_C(1) << 42u;
-}
-
-static uint32_t AgxwG17rDriverRootIdx(const AGXW_G17R_STATE *St)
-{
-    const struct agxw_hardware_profile *profile =
-        (St != NULL && St->Adapter != NULL) ? AgxwHardwareProfile(St->Adapter) : NULL;
-    if (profile != NULL && profile->private_end > profile->private_start)
-        return (uint32_t)(profile->private_start >> 36u);
-    return 1u;
 }
 
 static VOID AgxwG17rWriteTimestampPa(uint64_t Pa, uint64_t Ns)
@@ -1909,17 +1889,16 @@ static VOID AgxwG17rWriteSetRootCounts(AGXW_G17R_STATE *St, HANDLE Key)
  *   refusals, reason 45); AgxwBindsDroppedRefused (reason 40). */
 static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
 {
-    static const PCWSTR names[21] = {
+    static const PCWSTR names[18] = {
         L"AgxwWalkedSlotsRetired",   L"AgxwWalkedHandOffsRefused", L"AgxwRefusedFenceSeen",
         L"AgxwRefusedFenceCompleted",   L"AgxwRefusedFenceCovered",      L"AgxwRefusedFenceLateSilenced",
         L"AgxwRefusedFenceOverflow",    L"AgxwSubmitOutOfOrder",         L"AgxwNoProducerRefused",
         L"AgxwBindsDroppedRefused",  L"AgxwPersistRefusedKept",    L"AgxwHandOffSwitches",
         L"AgxwContainedLoses",       L"AgxwContainedCommands",     L"AgxwGlobalLoses",
-        L"AgxwContainedLastPid",     L"AgxwContainedLastSite",     L"AgxwLegacyGlobalLose",
-        L"AgxwTtbatSwitches",        L"AgxwTtbatResidentHits",     L"AgxwTtbatEvictions"};
+        L"AgxwContainedLastPid",     L"AgxwContainedLastSite",     L"AgxwLegacyGlobalLose"};
     PAGXW_ADAPTER adapter = St->Adapter;
     UNICODE_STRING name;
-    ULONG values[21];
+    ULONG values[18];
     ULONG i;
 
     values[0] = (ULONG)InterlockedCompareExchange(&St->WalkedSlotsRetired, 0, 0);
@@ -1942,9 +1921,6 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
     values[15] = (ULONG)InterlockedCompareExchange(&St->ContainedLastPid, 0, 0);
     values[16] = (ULONG)InterlockedCompareExchange(&St->ContainedLastSite, 0, 0);
     values[17] = St->LegacyGlobalLose ? 1u : 0u;
-    values[18] = (ULONG)InterlockedCompareExchange(&St->TtbatSwitches, 0, 0);
-    values[19] = (ULONG)InterlockedCompareExchange(&St->TtbatResidentHits, 0, 0);
-    values[20] = (ULONG)InterlockedCompareExchange(&St->TtbatEvictions, 0, 0);
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -3538,7 +3514,6 @@ typedef struct _AGXW_G17R_UAT_DIRTY_RANGE {
 typedef struct _AGXW_G17R_MAPPER {
     struct agxw_kernel_uat_mapper Mapper; /* MUST remain offset 0 for Vm->Mapper */
     AGXW_G17R_STATE *State;
-    AGXW_G17R_VM *Vm;
     HANDLE Process;
     AGXW_G17R_UAT_DIRTY_RANGE DirtyRanges[AGXW_G17R_UAT_DIRTY_SLOTS];
     uint32_t DirtyCount;
@@ -3778,12 +3753,7 @@ static void AgxwG17rUatTlbi(void *Context)
     if (wrapper != NULL && wrapper->DirtyCount != 0u)
         AgxwG17rUatFlushDirty(wrapper);
     if (st != NULL && st->SharedContext != 0u)
-    {
-        uint32_t ctx = (wrapper != NULL && wrapper->Vm != NULL && wrapper->Vm->Context != 0u)
-                           ? wrapper->Vm->Context
-                           : st->SharedContext;
-        AgxwG17SessionTlbiAsid(ctx);
-    }
+        AgxwG17SessionTlbiAsid(st->SharedContext);
     else
         AgxwG17SessionTlbiAll();
 }
@@ -3885,20 +3855,29 @@ static uint64_t AgxwG17rResolveTimestampVaPaLocked(AGXW_G17R_STATE *St, const AG
     return (leafPte & NTASI_AGX_UAT_OFFSET_MASK) + (va & (AGXW_G17R_PAGE - 1u));
 }
 
+static __forceinline VOID AgxwG17rClearDriverPdeSnapLocked(AGXW_G17R_VM *Vm)
+{
+    if (Vm == NULL)
+        return;
+    Vm->DriverRootCount = 0u;
+    Vm->DriverMidCount = 0u;
+    Vm->DriverPdeSnapValid = FALSE;
+}
+
 /* Snapshot the exact root and mid PDEs covering every driver object (and its
- * guard pages) in Vm once ObjectsVerified is proven TRUE. All J813 driver VAs
- * lie in [AGXW_J813_DRIVER_START, AGXW_J813_DRIVER_END), which sits under
- * root[1] in the 42-bit 3-level 16 KiB UAT hierarchy (shift 36 -> 25 -> 14). */
+ * guard pages) in Vm once ObjectsVerified is proven TRUE. On G15C/AGX3, driver
+ * objects span multiple L0 roots (e.g. root[1] + root[7]) and >64 L2 mids in
+ * the 42-bit 3-level 16 KiB UAT hierarchy (shift 36 -> 25 -> 14). */
 static VOID AgxwG17rCaptureDriverPdesLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm)
 {
     const struct agxw_g17_vm_object *objs;
     const uint64_t tableMask = NTASI_AGX_UAT_PTE_VALID | NTASI_AGX_UAT_PTE_TYPE;
-    const uint32_t rootIdx = AgxwG17rDriverRootIdx(St);
-    uint64_t rootCpu, rootPde, midPa, midCpu;
+    uint64_t rootCpu;
+    uint64_t rootMidCpu[AGXW_G17R_DRIVER_PDE_MAX_ROOTS];
+    uint32_t rootCount = 0u;
     uint32_t midCount = 0u;
 
-    Vm->DriverPdeSnapValid = FALSE;
-    Vm->DriverMidCount = 0u;
+    AgxwG17rClearDriverPdeSnapLocked(Vm);
     if (St == NULL || Vm == NULL || !Vm->ObjectsVerified || Vm->Root == 0u ||
         Vm->ObjectCount == 0u)
         return;
@@ -3908,50 +3887,87 @@ static VOID AgxwG17rCaptureDriverPdesLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *V
     rootCpu = AgxwG17rResolveTableCpuLocked(St, Vm->Root);
     if (rootCpu == 0u)
         return;
-    rootPde = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)rootCpu +
-                                           (SIZE_T)rootIdx * sizeof(uint64_t));
-    if ((rootPde & tableMask) != tableMask)
-        return;
-    midPa = rootPde & NTASI_AGX_UAT_OFFSET_MASK;
-    midCpu = AgxwG17rResolveTableCpuLocked(St, midPa);
-    if (midCpu == 0u)
-        return;
     for (uint32_t i = 0u; i < Vm->ObjectCount; i++)
     {
-        uint64_t lo = objs[i].va >= AGXW_G17R_PAGE ? objs[i].va - AGXW_G17R_PAGE : 0u;
-        uint64_t hi = objs[i].va + (uint64_t)objs[i].pages * AGXW_G17R_PAGE + AGXW_G17R_PAGE;
-        uint32_t firstMid, lastMid;
+        uint64_t objBytes = (uint64_t)objs[i].pages * AGXW_G17R_PAGE;
+        uint64_t lo, hi;
+        uint32_t firstRoot, lastRoot;
 
-        if ((lo >> 36u) != rootIdx || ((hi - 1u) >> 36u) != rootIdx)
+        if (objs[i].pages == 0u || objs[i].va > UINT64_MAX - objBytes - AGXW_G17R_PAGE)
             return;
-        firstMid = (uint32_t)((lo >> 25u) & 0x7ffu);
-        lastMid = (uint32_t)(((hi - 1u) >> 25u) & 0x7ffu);
-        for (uint32_t m = firstMid; m <= lastMid; m++)
+        lo = objs[i].va >= AGXW_G17R_PAGE ? objs[i].va - AGXW_G17R_PAGE : 0u;
+        hi = objs[i].va + objBytes + AGXW_G17R_PAGE;
+        firstRoot = (uint32_t)(lo >> 36u);
+        lastRoot = (uint32_t)((hi - 1u) >> 36u);
+        if (lastRoot > 63u)
+            return;
+        for (uint32_t r = firstRoot; r <= lastRoot; r++)
         {
-            BOOLEAN seen = FALSE;
-            for (uint32_t k = 0u; k < midCount; k++)
+            uint32_t rootSlot = rootCount;
+            uint64_t rLo, rHi;
+            uint32_t firstMid, lastMid;
+
+            for (uint32_t s = 0u; s < rootCount; s++)
             {
-                if (Vm->DriverMidIdx[k] == (uint16_t)m)
+                if (Vm->DriverRootIdx[s] == (uint16_t)r)
                 {
-                    seen = TRUE;
+                    rootSlot = s;
                     break;
                 }
             }
-            if (seen)
-                continue;
-            if (midCount >= RTL_NUMBER_OF(Vm->DriverMidIdx))
-                return;
-            Vm->DriverMidIdx[midCount] = (uint16_t)m;
-            Vm->DriverMidPde[midCount] =
-                *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)midCpu +
-                                             (SIZE_T)m * sizeof(uint64_t));
-            midCount++;
+            if (rootSlot == rootCount)
+            {
+                uint64_t rootPde, midPa, midCpu;
+
+                if (rootCount >= AGXW_G17R_DRIVER_PDE_MAX_ROOTS)
+                    return;
+                rootPde = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)rootCpu +
+                                                       (SIZE_T)r * sizeof(uint64_t));
+                if ((rootPde & tableMask) != tableMask)
+                    return;
+                midPa = rootPde & NTASI_AGX_UAT_OFFSET_MASK;
+                midCpu = AgxwG17rResolveTableCpuLocked(St, midPa);
+                if (midCpu == 0u)
+                    return;
+                Vm->DriverRootIdx[rootCount] = (uint16_t)r;
+                Vm->DriverRootPde[rootCount] = rootPde;
+                rootMidCpu[rootCount] = midCpu;
+                rootSlot = rootCount++;
+            }
+
+            rLo = (r == firstRoot) ? lo : ((uint64_t)r << 36u);
+            rHi = (r == lastRoot) ? hi : ((uint64_t)(r + 1u) << 36u);
+            firstMid = (uint32_t)((rLo >> 25u) & 0x7ffu);
+            lastMid = (uint32_t)(((rHi - 1u) >> 25u) & 0x7ffu);
+            for (uint32_t m = firstMid; m <= lastMid; m++)
+            {
+                BOOLEAN seen = FALSE;
+                for (uint32_t k = 0u; k < midCount; k++)
+                {
+                    if (Vm->DriverMidRootSlot[k] == (uint8_t)rootSlot &&
+                        Vm->DriverMidIdx[k] == (uint16_t)m)
+                    {
+                        seen = TRUE;
+                        break;
+                    }
+                }
+                if (seen)
+                    continue;
+                if (midCount >= AGXW_G17R_DRIVER_PDE_MAX_MIDS)
+                    return;
+                Vm->DriverMidRootSlot[midCount] = (uint8_t)rootSlot;
+                Vm->DriverMidIdx[midCount] = (uint16_t)m;
+                Vm->DriverMidPde[midCount] =
+                    *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)rootMidCpu[rootSlot] +
+                                                 (SIZE_T)m * sizeof(uint64_t));
+                midCount++;
+            }
         }
     }
-    if (midCount == 0u)
+    if (rootCount == 0u || midCount == 0u)
         return;
     Vm->DriverRootPa = Vm->Root;
-    Vm->DriverRootPde = rootPde;
+    Vm->DriverRootCount = rootCount;
     Vm->DriverMidCount = midCount;
     Vm->DriverPdeSnapValid = TRUE;
 }
@@ -3959,27 +3975,45 @@ static VOID AgxwG17rCaptureDriverPdesLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *V
 static BOOLEAN AgxwG17rDriverPdesIntactLocked(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm)
 {
     const uint64_t tableMask = NTASI_AGX_UAT_PTE_VALID | NTASI_AGX_UAT_PTE_TYPE;
-    const uint32_t rootIdx = AgxwG17rDriverRootIdx(St);
-    uint64_t rootCpu, rootPde, midPa, midCpu;
+    uint64_t rootCpu;
+    uint64_t rootMidCpu[AGXW_G17R_DRIVER_PDE_MAX_ROOTS];
 
     if (St == NULL || Vm == NULL || !Vm->ObjectsVerified || !Vm->DriverPdeSnapValid ||
-        Vm->DriverMidCount == 0u || Vm->Root == 0u || Vm->Root != Vm->DriverRootPa)
+        Vm->DriverRootCount == 0u ||
+        Vm->DriverRootCount > AGXW_G17R_DRIVER_PDE_MAX_ROOTS ||
+        Vm->DriverMidCount == 0u ||
+        Vm->DriverMidCount > AGXW_G17R_DRIVER_PDE_MAX_MIDS ||
+        Vm->Root == 0u || Vm->Root != Vm->DriverRootPa)
         return FALSE;
     rootCpu = AgxwG17rResolveTableCpuLocked(St, Vm->Root);
     if (rootCpu == 0u)
         return FALSE;
-    rootPde = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)rootCpu +
-                                           (SIZE_T)rootIdx * sizeof(uint64_t));
-    if (rootPde != Vm->DriverRootPde || (rootPde & tableMask) != tableMask)
-        return FALSE;
-    midPa = rootPde & NTASI_AGX_UAT_OFFSET_MASK;
-    midCpu = AgxwG17rResolveTableCpuLocked(St, midPa);
-    if (midCpu == 0u)
-        return FALSE;
+    for (uint32_t s = 0u; s < Vm->DriverRootCount; s++)
+    {
+        uint32_t rIdx = Vm->DriverRootIdx[s];
+        uint64_t rootPde, midPa, midCpu;
+
+        if (rIdx > 63u)
+            return FALSE;
+        rootPde = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)rootCpu +
+                                               (SIZE_T)rIdx * sizeof(uint64_t));
+        if (rootPde != Vm->DriverRootPde[s] || (rootPde & tableMask) != tableMask)
+            return FALSE;
+        midPa = rootPde & NTASI_AGX_UAT_OFFSET_MASK;
+        midCpu = AgxwG17rResolveTableCpuLocked(St, midPa);
+        if (midCpu == 0u)
+            return FALSE;
+        rootMidCpu[s] = midCpu;
+    }
     for (uint32_t k = 0u; k < Vm->DriverMidCount; k++)
     {
-        uint64_t cur = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)midCpu +
-                                                    (SIZE_T)Vm->DriverMidIdx[k] * sizeof(uint64_t));
+        uint8_t slot = Vm->DriverMidRootSlot[k];
+        uint64_t cur;
+
+        if (slot >= Vm->DriverRootCount || Vm->DriverMidIdx[k] >= 2048u)
+            return FALSE;
+        cur = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)rootMidCpu[slot] +
+                                           (SIZE_T)Vm->DriverMidIdx[k] * sizeof(uint64_t));
         if (cur != Vm->DriverMidPde[k])
             return FALSE;
     }
@@ -4157,211 +4191,10 @@ static VOID AgxwG17rRecordBinding(AGXW_G17R_STATE *St, USHORT Ddi, const AGXW_G1
                        ((ULONGLONG)(used & 0xfffffu) << 20) | (generation & 0xfffffu));
 }
 
-static VOID AgxwG17rInitTtbatPoolLocked(AGXW_G17R_STATE *St)
-{
-    ULONG i;
-
-    if (St == NULL)
-        return;
-    /* G14 v27.2, G15C/S/G, G16G, G16X, and G18G dynamically encode context_id
-     * per submit and support the full 32-slot hardware TTBAT LRU pool (slots 5..36).
-     * G17 M5 binds context once at job_open in SKSM channel config -> pool size 1. */
-    St->TtbatPoolSize =
-        (St->Boot != NULL &&
-         (St->Boot->config.is_g14_v27_2 != 0u || St->Boot->config.is_g15c != 0u ||
-          St->Boot->config.is_g16x != 0u || St->Boot->config.is_g18g != 0u))
-            ? AGXW_TTBAT_POOL_MAX
-            : 1u;
-    St->TtbatLruSeq = 0u;
-    for (i = 0u; i < AGXW_TTBAT_POOL_MAX; i++)
-    {
-        RtlZeroMemory(&St->TtbatPool[i], sizeof(St->TtbatPool[i]));
-        St->TtbatPool[i].HwContext = AGXW_TTBAT_POOL_FIRST_SLOT + i;
-    }
-}
-
-static VOID AgxwG17rBuildVmTtb(const AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm,
-                               uint64_t Root, uint32_t Ctx, uint64_t TtbOut[2])
-{
-    const uint64_t upperRoot =
-        (St->Boot != NULL && St->Boot->config.is_g14_v27_2 != 0u &&
-         St->Boot->trace.upper_root != 0u)
-            ? St->Boot->trace.upper_root
-            : Vm->EmptyRoot;
-
-    TtbOut[0] = Root | 1u | ((uint64_t)Ctx << 48);
-    TtbOut[1] = upperRoot | 1u | ((uint64_t)Ctx << 48);
-}
-
-/* G3.1, DeviceLock held: retract hardware TTBAT pool slot `PoolIdx` back to
- * (EmptyRoot, EmptyRoot) + TLBI ASIDE1OS(ctx) and detach any VMs bound to it. */
-static int AgxwG17rRetractPoolSlotLocked(AGXW_G17R_STATE *St, ULONG PoolIdx,
-                                         USHORT Ddi, ULONG Where)
-{
-    uint32_t ctx;
-    uint64_t empty;
-    int result = 0;
-
-    if (St == NULL || PoolIdx >= AGXW_TTBAT_POOL_MAX)
-        return 0;
-    if (!St->TtbatPool[PoolIdx].Resident)
-        return 0;
-
-    ctx = St->TtbatPool[PoolIdx].HwContext;
-    if (St->Adapter == NULL ||
-        InterlockedCompareExchange(&St->Adapter->G17GpuOff, 0, 0) == 0)
-    {
-        if (!AgxwG17rPowerLostLocked(St))
-        {
-            if (ctx == 0u || St->EmptyRootCpu == NULL)
-                return AGXW_G17_BOOT_ERR_STATE;
-            empty = St->EmptyRoot | 1u | ((uint64_t)ctx << 48);
-            result = agxw_g17_boot_redirect_context(St->Boot, ctx, empty, empty);
-            if (result != 0)
-            {
-                AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PUBLISH_FAILED, result, Where, empty);
-                return result;
-            }
-            St->TtbatPool[PoolIdx].Published = TRUE;
-            St->TtbatPublished = TRUE;
-        }
-    }
-    St->TtbatPool[PoolIdx].Resident = FALSE;
-    St->TtbatPool[PoolIdx].Process = NULL;
-    St->TtbatPool[PoolIdx].Root = 0u;
-    St->TtbatPool[PoolIdx].Ttb[0] = 0u;
-    St->TtbatPool[PoolIdx].Ttb[1] = 0u;
-    for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
-    {
-        if (St->Vm[v].Assigned && St->Vm[v].TtbatPoolIdx == (INT)PoolIdx)
-        {
-            St->Vm[v].TtbatPoolIdx = -1;
-            St->Vm[v].Context = St->SharedContext;
-            if (St->ActiveSlot == v)
-            {
-                St->ActiveSlot = 0u;
-                St->ActiveRoot = 0u;
-            }
-        }
-    }
-    return 0;
-}
-
-/* G3.1, DeviceLock held: detach a departing or root-moving VM from its resident
- * TTBAT pool slot. Retracts hardware TTBAT to EmptyRoot + TLBI ASIDE1OS ONLY if
- * no other assigned published VM shares the same (Process, Root) in that slot. */
-static int AgxwG17rRetractVmIfSolePoolOwnerLocked(AGXW_G17R_STATE *St, ULONG VmId,
-                                                  USHORT Ddi, ULONG Where)
-{
-    AGXW_G17R_VM *vm;
-    INT poolIdx;
-    ULONG sibling = 0u;
-
-    if (St == NULL || VmId == 0u || VmId >= AGXW_VM_CONTEXT_COUNT)
-        return 0;
-    vm = &St->Vm[VmId];
-    poolIdx = vm->TtbatPoolIdx;
-    if (poolIdx < 0 || (ULONG)poolIdx >= AGXW_TTBAT_POOL_MAX)
-        return 0;
-    for (ULONG v = 1u; v < AGXW_VM_CONTEXT_COUNT; v++)
-    {
-        if (v == VmId || !St->Vm[v].Assigned || !St->Vm[v].Published)
-            continue;
-        if (St->Vm[v].TtbatPoolIdx == poolIdx &&
-            St->Vm[v].Process == vm->Process && St->Vm[v].Root == vm->Root)
-        {
-            sibling = v;
-            break;
-        }
-    }
-    if (sibling != 0u)
-    {
-        vm->TtbatPoolIdx = -1;
-        vm->Context = St->SharedContext;
-        if (St->ActiveSlot == VmId)
-            St->ActiveSlot = sibling;
-        return 0;
-    }
-    return AgxwG17rRetractPoolSlotLocked(St, (ULONG)poolIdx, Ddi, Where);
-}
-
-/* G3.1, DeviceLock held: select a TTBAT pool slot for `Vm`:
- *  1. Resident hit matching (Process, Root) -> zero TTBAT writes.
- *  2. Free non-resident slot -> allocate without eviction.
- *  3. LRU eviction of oldest non-inflight resident slot. */
-static BOOLEAN AgxwG17rSelectPoolSlotLocked(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm,
-                                            ULONG *PoolIdxOut, BOOLEAN *AlreadyResidentOut)
-{
-    const ULONG poolSize = (St->TtbatPoolSize != 0u && St->TtbatPoolSize <= AGXW_TTBAT_POOL_MAX)
-                               ? St->TtbatPoolSize
-                               : 1u;
-    ULONG freeIdx = AGXW_TTBAT_POOL_MAX;
-    ULONG lruIdx = AGXW_TTBAT_POOL_MAX;
-    ULONGLONG lruSeq = UINT64_MAX;
-    ULONG i;
-
-    *PoolIdxOut = 0u;
-    *AlreadyResidentOut = FALSE;
-    if (poolSize == 1u)
-    {
-        *PoolIdxOut = 0u;
-        *AlreadyResidentOut = St->TtbatPool[0].Resident &&
-                              St->TtbatPool[0].Process == Vm->Process &&
-                              St->TtbatPool[0].Root == Vm->Root;
-        return TRUE;
-    }
-
-    for (i = 0u; i < poolSize; i++)
-    {
-        if (St->TtbatPool[i].Resident)
-        {
-            if (St->TtbatPool[i].Process == Vm->Process &&
-                St->TtbatPool[i].Root == Vm->Root)
-            {
-                *PoolIdxOut = i;
-                *AlreadyResidentOut = TRUE;
-                return TRUE;
-            }
-        }
-        else if (freeIdx == AGXW_TTBAT_POOL_MAX)
-        {
-            freeIdx = i;
-        }
-    }
-    if (freeIdx != AGXW_TTBAT_POOL_MAX)
-    {
-        *PoolIdxOut = freeIdx;
-        return TRUE;
-    }
-
-    /* All pool slots are resident: pick the least-recently-used slot that has
-     * no in-flight work on any VM sharing it. */
-    for (i = 0u; i < poolSize; i++)
-    {
-        BOOLEAN busy = FALSE;
-        if (St->InflightSlot != 0u && St->InflightSlot < AGXW_G17R_SLOTS &&
-            St->Vm[St->InflightSlot].TtbatPoolIdx == (INT)i)
-            busy = TRUE;
-        for (ULONG v = 1u; !busy && v < AGXW_VM_CONTEXT_COUNT; v++)
-        {
-            if (St->Vm[v].Assigned && St->Vm[v].TtbatPoolIdx == (INT)i &&
-                (St->Vm[v].Inflight || St->Vm[v].AliasInflightCount != 0u))
-                busy = TRUE;
-        }
-        if (!busy && St->TtbatPool[i].LastUsedSeq < lruSeq)
-        {
-            lruSeq = St->TtbatPool[i].LastUsedSeq;
-            lruIdx = i;
-        }
-    }
-    if (lruIdx == AGXW_TTBAT_POOL_MAX)
-        return FALSE;
-    *PoolIdxOut = lruIdx;
-    return TRUE;
-}
-
-/* Item 50 + G3.1, DeviceLock held: retract the currently active VM's hardware
- * TTBAT slot back to (EmptyRoot, EmptyRoot) + TLBI ASIDE1OS(ctx). */
+/* Item 50 (H1, H2, H5, H10), DeviceLock held: retract the currently published
+ * client VM from hardware TTBAT[SharedContext] by writing (EmptyRoot, EmptyRoot)
+ * and issuing TLBI ASIDE1OS(SharedContext). Must be called only when no work
+ * is in flight (or after a fault/stop). */
 static int AgxwG17rRetractActiveLocked(AGXW_G17R_STATE *St, USHORT Ddi, ULONG Where)
 {
     uint32_t ctx;
@@ -4370,12 +4203,6 @@ static int AgxwG17rRetractActiveLocked(AGXW_G17R_STATE *St, USHORT Ddi, ULONG Wh
 
     if (St == NULL || St->ActiveSlot == 0u)
         return 0;
-    if (St->ActiveSlot < AGXW_VM_CONTEXT_COUNT &&
-        St->Vm[St->ActiveSlot].TtbatPoolIdx >= 0)
-    {
-        return AgxwG17rRetractPoolSlotLocked(
-            St, (ULONG)St->Vm[St->ActiveSlot].TtbatPoolIdx, Ddi, Where);
-    }
     if (St->Adapter != NULL &&
         InterlockedCompareExchange(&St->Adapter->G17GpuOff, 0, 0) != 0)
     {
@@ -4385,6 +4212,9 @@ static int AgxwG17rRetractActiveLocked(AGXW_G17R_STATE *St, USHORT Ddi, ULONG Wh
     }
     if (AgxwG17rPowerLostLocked(St))
     {
+        /* A device goes before the wake restarted the GPU: the table that
+         * named its root went with the power, and the restart writes a new one
+         * (AgxwG17rColdRestartLocked). Nothing can walk the root meanwhile. */
         St->ActiveSlot = 0u;
         St->ActiveRoot = 0u;
         return 0;
@@ -4488,117 +4318,56 @@ static VOID AgxwG17rDescribeRecoveryLocked(AGXW_G17R_STATE *St)
     }
 }
 
-/* Item 50 + G3.1, DeviceLock held: ensure `Slot`'s VM root is resident in a
- * hardware TTBAT pool slot. On a multi-slot resident hit, skips TTBAT writes
- * and handoff locks completely (issuing targeted ASID TLBI only if PTEs changed
- * while inactive). On a pool miss, allocates a free slot or evicts an idle LRU
- * slot and publishes (TTB0, TTB1) into hardware TTBAT[HwContext]. */
+/* Item 50 (H1, H2), DeviceLock held: publish Slot's recorded root into
+ * hardware TTBAT[SharedContext] under the firmware handoff lock and issue
+ * TLBI ASIDE1OS(SharedContext). */
 static int AgxwG17rPublishActiveLocked(AGXW_G17R_STATE *St, ULONG Slot, USHORT Ddi, ULONG Where)
 {
     AGXW_G17R_VM *vm;
-    ULONG poolIdx = 0u;
-    BOOLEAN residentHit = FALSE;
-    uint64_t ttb[2] = {0, 0};
     uint64_t readback[2] = {0, 0};
     int result;
 
     if (St == NULL || Slot == 0u || Slot >= AGXW_VM_CONTEXT_COUNT)
         return AGXW_G17_BOOT_ERR_ARGUMENT;
     vm = &St->Vm[Slot];
-    if (!vm->Assigned || !vm->Published || vm->Root == 0u)
+    if (!vm->Assigned || !vm->Published || vm->Context == 0u)
         return AGXW_G17_BOOT_ERR_STATE;
-    if (St->TtbatPoolSize == 0u)
-        AgxwG17rInitTtbatPoolLocked(St);
-
-    if (St->ActiveSlot == Slot && St->ActiveRoot == vm->Root &&
-        vm->TtbatPoolIdx >= 0 && (ULONG)vm->TtbatPoolIdx < St->TtbatPoolSize &&
-        St->TtbatPool[vm->TtbatPoolIdx].Resident &&
-        St->TtbatPool[vm->TtbatPoolIdx].Root == vm->Root)
-    {
-        St->TtbatPool[vm->TtbatPoolIdx].LastUsedSeq = ++St->TtbatLruSeq;
+    if (St->ActiveSlot == Slot && St->ActiveRoot == vm->Root)
         return 0;
-    }
-
-    if (!AgxwG17rSelectPoolSlotLocked(St, vm, &poolIdx, &residentHit))
-        return AGXW_G17_BOOT_ERR_BUSY;
-
-    if (residentHit)
+    if (St->TtbatPublished && St->ActiveSlot != 0u && St->ActiveSlot < AGXW_VM_CONTEXT_COUNT)
     {
-        uint32_t hwCtx = St->TtbatPool[poolIdx].HwContext;
-        vm->TtbatPoolIdx = (INT)poolIdx;
-        vm->Context = hwCtx;
-        vm->Ttb[0] = St->TtbatPool[poolIdx].Ttb[0];
-        vm->Ttb[1] = St->TtbatPool[poolIdx].Ttb[1];
-        St->TtbatPool[poolIdx].LastUsedSeq = ++St->TtbatLruSeq;
-        if (vm->LastPteChangeSeq > St->TtbatPool[poolIdx].LastTlbFlushSeq)
+        const AGXW_G17R_VM *activeVm = &St->Vm[St->ActiveSlot];
+        if (activeVm->Assigned && activeVm->Published &&
+            activeVm->Process != NULL && activeVm->Process == vm->Process &&
+            activeVm->Context == vm->Context &&
+            St->ActiveRoot == vm->Root &&
+            activeVm->Ttb[0] == vm->Ttb[0] && activeVm->Ttb[1] == vm->Ttb[1] &&
+            activeVm->LastTlbFlushSeq == St->PteChangeSeqGen)
         {
-            if (St->Adapter != NULL &&
-                InterlockedCompareExchange(&St->Adapter->G17GpuOff, 0, 0) == 0)
-                AgxwG17SessionTlbiAsid(hwCtx);
-            St->TtbatPool[poolIdx].LastTlbFlushSeq = St->PteChangeSeqGen;
+            St->ActiveSlot = Slot;
+            vm->LastTlbFlushSeq = St->PteChangeSeqGen;
+            return 0;
         }
-        vm->LastTlbFlushSeq = St->TtbatPool[poolIdx].LastTlbFlushSeq;
-        if (St->ActiveSlot != Slot)
-        {
-            (VOID)InterlockedIncrement(&St->TtbatSwitches);
-            (VOID)InterlockedIncrement(&St->TtbatResidentHits);
-        }
-        St->ActiveSlot = Slot;
-        St->ActiveRoot = vm->Root;
-        return 0;
     }
-
-    /* Pool miss: allocate free slot or evict idle LRU slot. */
-    if (St->TtbatPool[poolIdx].Resident)
+    result = St->TtbatPublished
+                 ? agxw_g17_boot_replace_context(St->Boot, vm->Context, vm->Ttb[0], vm->Ttb[1])
+                 : agxw_g17_boot_publish_context(St->Boot, vm->Context, vm->Ttb[0], vm->Ttb[1]);
+    if (result != 0)
     {
-        for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
-        {
-            if (St->Vm[v].Assigned && St->Vm[v].TtbatPoolIdx == (INT)poolIdx)
-            {
-                St->Vm[v].TtbatPoolIdx = -1;
-                St->Vm[v].Context = St->SharedContext;
-            }
-        }
-        (VOID)InterlockedIncrement(&St->TtbatEvictions);
+        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PUBLISH_FAILED, result, Where, vm->Ttb[0]);
+        return result;
     }
+    St->TtbatPublished = TRUE;
+    (VOID)agxw_g17_boot_read_context(St->Boot, vm->Context, readback);
+    if (readback[0] != vm->Ttb[0] || readback[1] != vm->Ttb[1])
     {
-        const uint32_t hwCtx = St->TtbatPool[poolIdx].HwContext;
-        AgxwG17rBuildVmTtb(St, vm, vm->Root, hwCtx, ttb);
-        result = St->TtbatPool[poolIdx].Published
-                     ? agxw_g17_boot_replace_context(St->Boot, hwCtx, ttb[0], ttb[1])
-                     : agxw_g17_boot_publish_context(St->Boot, hwCtx, ttb[0], ttb[1]);
-        if (result != 0)
-        {
-            AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PUBLISH_FAILED, result, Where, ttb[0]);
-            return result;
-        }
-        St->TtbatPool[poolIdx].Published = TRUE;
-        St->TtbatPublished = TRUE;
-        (VOID)agxw_g17_boot_read_context(St->Boot, hwCtx, readback);
-        if (readback[0] != ttb[0] || readback[1] != ttb[1])
-        {
-            AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PUBLISH_FAILED, AGXW_G17_BOOT_ERR_ROOTS,
-                           Where, readback[0]);
-            return AGXW_G17_BOOT_ERR_ROOTS;
-        }
-        St->TtbatPool[poolIdx].Resident = TRUE;
-        St->TtbatPool[poolIdx].Process = vm->Process;
-        St->TtbatPool[poolIdx].Root = vm->Root;
-        St->TtbatPool[poolIdx].Ttb[0] = ttb[0];
-        St->TtbatPool[poolIdx].Ttb[1] = ttb[1];
-        St->TtbatPool[poolIdx].LastUsedSeq = ++St->TtbatLruSeq;
-        St->TtbatPool[poolIdx].LastTlbFlushSeq = St->PteChangeSeqGen;
-
-        vm->TtbatPoolIdx = (INT)poolIdx;
-        vm->Context = hwCtx;
-        vm->Ttb[0] = ttb[0];
-        vm->Ttb[1] = ttb[1];
-        vm->LastTlbFlushSeq = St->PteChangeSeqGen;
-        St->ContextsBusy |= (UINT64_C(1) << hwCtx);
-        St->ActiveSlot = Slot;
-        St->ActiveRoot = vm->Root;
-        (VOID)InterlockedIncrement(&St->TtbatSwitches);
+        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PUBLISH_FAILED, AGXW_G17_BOOT_ERR_ROOTS, Where,
+                       readback[0]);
+        return AGXW_G17_BOOT_ERR_ROOTS;
     }
+    St->ActiveSlot = Slot;
+    St->ActiveRoot = vm->Root;
+    vm->LastTlbFlushSeq = St->PteChangeSeqGen;
     return 0;
 }
 
@@ -4667,7 +4436,6 @@ static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
         }
     }
     RtlZeroMemory(vm, sizeof(*vm));
-    vm->TtbatPoolIdx = -1;
     vm->EmptyRoot = st->EmptyRoot;
     vm->EmptyRootCpu = st->EmptyRootCpu;
     vm->Context = ctx;
@@ -4793,8 +4561,8 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
              * EmptyRoot + TLBI ASIDE1OS, and parked SharedJob without powering off
              * the GPU. Free this departing VM cleanly while keeping desktop/GPU alive. */
             (VOID)InterlockedIncrement(&st->HdCtxRecoveries);
-            if (st->ActiveSlot == VmId || vm->TtbatPoolIdx >= 0)
-                (VOID)AgxwG17rRetractVmIfSolePoolOwnerLocked(st, VmId, AGXW_G17_DDI_DESTROY_DEVICE, where);
+            if (st->ActiveSlot == VmId)
+                (VOID)AgxwG17rRetractActiveLocked(st, AGXW_G17_DDI_DESTROY_DEVICE, where);
             if (st->SharedJobOwner == VmId)
                 AgxwG17rParkSharedJobLocked(st, VmId);
             AgxwG17rFreeVmMapperLocked(st, vm);
@@ -4806,7 +4574,6 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
             if (st->Boot != NULL && st->Boot->config.is_g15c && st->SharedJob != NULL && vm->Ttb[0] != 0u)
                 agxw_g15_job_forget_vm(st->SharedJob, vm->Ttb[0]);
             RtlZeroMemory(vm, sizeof(*vm));
-            vm->TtbatPoolIdx = -1;
             return 0;
         }
         (VOID)InterlockedIncrement(&st->HdLosses);
@@ -4816,8 +4583,8 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
             agxw_g17_boot_fault(st->Boot, AGXW_G17_JOB_ERR_TIMEOUT, 0x44535452u /* 'DSTR' */);
         AgxwG17rLose(st, st->SharedJob != NULL ? st->SharedJob : vm->Job, AGXW_G17_JOB_ERR_TIMEOUT);
         AgxwG17rDropOutstanding(st);
-        if (st->ActiveSlot == VmId || vm->TtbatPoolIdx >= 0)
-            (VOID)AgxwG17rRetractVmIfSolePoolOwnerLocked(st, VmId, AGXW_G17_DDI_DESTROY_DEVICE, where);
+        if (st->ActiveSlot == VmId)
+            (VOID)AgxwG17rRetractActiveLocked(st, AGXW_G17_DDI_DESTROY_DEVICE, where);
         if (st->SharedJobOwner == VmId)
             AgxwG17rParkSharedJobLocked(st, VmId);
         if (agxw_vm_g17_fence_live(&st->Fences, VmId) != 0u)
@@ -4828,15 +4595,14 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
         if (st->Boot != NULL && st->Boot->config.is_g15c && st->SharedJob != NULL && vm->Ttb[0] != 0u)
             agxw_g15_job_forget_vm(st->SharedJob, vm->Ttb[0]);
         RtlZeroMemory(vm, sizeof(*vm));
-        vm->TtbatPoolIdx = -1;
         return 0;
     }
-    /* Item 50 H10 + G3.1: if this VM is published in ANY hardware TTBAT pool
-     * slot and is the sole owner of that slot, retract to the shared empty root
-     * and issue TLBI ASIDE1OS(ctx) before VidMm reclaims this VM's root page. */
-    if (st->ActiveSlot == VmId || vm->TtbatPoolIdx >= 0)
+    /* Item 50 H10: if this VM is currently published in hardware TTBAT,
+     * retract to the shared empty root and issue TLBI ASIDE1OS(ctx) before
+     * returning so VidMm may safely reclaim this VM's root page. */
+    if (st->ActiveSlot == VmId)
     {
-        result = AgxwG17rRetractVmIfSolePoolOwnerLocked(st, VmId, AGXW_G17_DDI_DESTROY_DEVICE, where);
+        result = AgxwG17rRetractActiveLocked(st, AGXW_G17_DDI_DESTROY_DEVICE, where);
         if (result == 0)
         {
             vm->Redirected = TRUE;
@@ -4868,7 +4634,6 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
         agxw_g15_job_forget_vm(st->SharedJob, vm->Ttb[0]);
     AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS, where, 0);
     RtlZeroMemory(vm, sizeof(*vm));
-    vm->TtbatPoolIdx = -1;
     return 0;
 }
 
@@ -4987,9 +4752,6 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     st->ThermalEffortCap = (LONG)AGXW_G17_EFFORT_MAX;
     st->RequireReservation = TRUE;
     st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;
-    AgxwG17rInitTtbatPoolLocked(st);
-    for (ULONG v = 0u; v < AGXW_G17R_SLOTS; v++)
-        st->Vm[v].TtbatPoolIdx = -1;
     st->Tables = (AGXW_G17R_TABLE *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
         (SIZE_T)AGXW_G17R_TABLES * sizeof(AGXW_G17R_TABLE),
@@ -5188,9 +4950,6 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
          * loss none is: the restart writes a new table. */
         if (st->ActiveSlot == VmId && AgxwG17rPowerLostLocked(st))
         {
-            AgxwG17rInitTtbatPoolLocked(st);
-            for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
-                st->Vm[v].TtbatPoolIdx = -1;
             st->ActiveSlot = 0u;
             st->ActiveRoot = 0u;
         }
@@ -5212,13 +4971,6 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
                                    STATUS_SUCCESS, where, vm->Ttb[0]);
                 }
                 st->ActiveRoot = Root;
-                if (vm->TtbatPoolIdx >= 0 && (ULONG)vm->TtbatPoolIdx < AGXW_TTBAT_POOL_MAX)
-                {
-                    st->TtbatPool[vm->TtbatPoolIdx].Root = Root;
-                    st->TtbatPool[vm->TtbatPoolIdx].Ttb[0] = ttb0;
-                    st->TtbatPool[vm->TtbatPoolIdx].Ttb[1] = ttb1;
-                    st->TtbatPool[vm->TtbatPoolIdx].LastTlbFlushSeq = st->PteChangeSeqGen;
-                }
                 vm->LastTlbFlushSeq = st->PteChangeSeqGen;
             }
             else if (vm->Mapper != NULL)
@@ -5226,10 +4978,16 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
                 /* Idle active VM whose root moved: retract hardware TTBAT to
                  * the empty root and reset the VM's mapper so its next submit
                  * hand-off cleanly configures over the new root and aliases pools. */
-                result = AgxwG17rRetractVmIfSolePoolOwnerLocked(
-                    st, VmId, AGXW_G17_DDI_SET_ROOT, where);
+                uint64_t empty = vm->EmptyRoot | 1u | ((uint64_t)vm->Context << 48);
+                result = agxw_g17_boot_replace_context(st->Boot, vm->Context, empty, empty);
                 if (result != 0)
+                {
+                    AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_PUBLISH_FAILED,
+                                   result, where, empty);
                     return STATUS_DEVICE_HARDWARE_ERROR;
+                }
+                st->ActiveSlot = 0u;
+                st->ActiveRoot = 0u;
                 vm->LastTlbFlushSeq = st->PteChangeSeqGen;
                 AgxwG17rFreeVmMapperLocked(st, vm);
                 vm->PoolsAliased = FALSE;
@@ -5250,41 +5008,21 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
                     return STATUS_DEVICE_HARDWARE_ERROR;
                 }
                 st->ActiveRoot = Root;
-                if (vm->TtbatPoolIdx >= 0 && (ULONG)vm->TtbatPoolIdx < AGXW_TTBAT_POOL_MAX)
-                {
-                    st->TtbatPool[vm->TtbatPoolIdx].Root = Root;
-                    st->TtbatPool[vm->TtbatPoolIdx].Ttb[0] = ttb0;
-                    st->TtbatPool[vm->TtbatPoolIdx].Ttb[1] = ttb1;
-                    st->TtbatPool[vm->TtbatPoolIdx].LastTlbFlushSeq = st->PteChangeSeqGen;
-                }
                 vm->LastTlbFlushSeq = st->PteChangeSeqGen;
             }
         }
-        else if (vm->Published && !vm->Inflight && vm->AliasInflightCount == 0u)
+        else if (vm->Published && !vm->Inflight && vm->AliasInflightCount == 0u &&
+                 vm->Mapper != NULL)
         {
-            /* G3.1: idle non-active VM whose VidMm root moved — if it is resident
-             * in a TTBAT pool slot, retract that slot before VidMm frees the old root! */
-            if (vm->TtbatPoolIdx >= 0)
+            /* Idle non-current VM whose VidMm root moved: drop cached mapper
+             * so next submit hand-off configures over the new root. */
+            AgxwG17rFreeVmMapperLocked(st, vm);
+            vm->PoolsAliased = FALSE;
+            vm->ObjectCount = 0u;
+            if (st->SharedJobOwner == VmId)
             {
-                result = AgxwG17rRetractVmIfSolePoolOwnerLocked(
-                    st, VmId, AGXW_G17_DDI_SET_ROOT, where);
-                if (result != 0)
-                    return STATUS_DEVICE_HARDWARE_ERROR;
-                /* Recompute ttb0/ttb1 after detach reset vm->Context. */
-                AgxwG17rBuildVmTtb(st, vm, Root, vm->Context, vm->Ttb);
-                ttb0 = vm->Ttb[0];
-                ttb1 = vm->Ttb[1];
-            }
-            if (vm->Mapper != NULL)
-            {
-                AgxwG17rFreeVmMapperLocked(st, vm);
-                vm->PoolsAliased = FALSE;
-                vm->ObjectCount = 0u;
-                if (st->SharedJobOwner == VmId)
-                {
-                    vm->Job = NULL;
-                    st->SharedJobOwner = 0u;
-                }
+                vm->Job = NULL;
+                st->SharedJobOwner = 0u;
             }
         }
         vm->Published = TRUE;
@@ -5293,6 +5031,8 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
         vm->Ttb[1] = ttb1;
         vm->ObjectsVerified = FALSE;
         vm->VerifiedObjectCount = 0u;
+        AgxwG17rClearDriverPdeSnapLocked(vm);
+        vm->DirectRangeUatGen++;
         if (st->ActiveSlot == VmId)
         {
             (VOID)agxw_g17_boot_read_context(st->Boot, vm->Context, readback);
@@ -5334,6 +5074,8 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
     vm->LastTlbFlushSeq = st->PteChangeSeqGen;
     vm->ObjectsVerified = FALSE;
     vm->VerifiedObjectCount = 0u;
+    AgxwG17rClearDriverPdeSnapLocked(vm);
+    vm->DirectRangeUatGen++;
     (VOID)agxw_g17_boot_read_context(st->Boot, vm->Context, readback);
     AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT,
                    readback[0] == ttb0 && readback[1] == ttb1 ? AGXW_G17_REASON_OK
@@ -5468,40 +5210,16 @@ BOOLEAN AgxwG17RenderProcessPublishedLocked(PAGXW_ADAPTER Adapter, HANDLE Proces
                                             uint32_t *Context)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
-    ULONG poolSize;
-    ULONG hits = 0u;
-    uint32_t hitCtx = 0u;
 
     if (Context != NULL)
         *Context = 0u;
-    if (st == NULL || Process == NULL)
+    if (st == NULL || Process == NULL || st->ActiveSlot == 0u ||
+        st->ActiveSlot >= AGXW_VM_CONTEXT_COUNT)
         return FALSE;
-    poolSize = (st->TtbatPoolSize != 0u && st->TtbatPoolSize <= AGXW_TTBAT_POOL_MAX)
-                   ? st->TtbatPoolSize
-                   : 1u;
-    for (ULONG i = 0u; i < poolSize; i++)
-    {
-        if (st->TtbatPool[i].Resident && st->TtbatPool[i].Process == Process)
-        {
-            hitCtx = st->TtbatPool[i].HwContext;
-            hits++;
-        }
-    }
-    if (hits == 0u)
-    {
-        if (st->ActiveSlot != 0u && st->ActiveSlot < AGXW_VM_CONTEXT_COUNT &&
-            st->Vm[st->ActiveSlot].Assigned && st->Vm[st->ActiveSlot].Process == Process)
-        {
-            if (Context != NULL)
-                *Context = st->Vm[st->ActiveSlot].Context;
-            return TRUE;
-        }
+    if (!st->Vm[st->ActiveSlot].Assigned || st->Vm[st->ActiveSlot].Process != Process)
         return FALSE;
-    }
-    /* Single resident TTBAT slot for Process -> targeted ASIDE1OS; multiple
-     * resident slots -> Context = 0 so caller issues VMALLE1OS. */
     if (Context != NULL)
-        *Context = (hits == 1u) ? hitCtx : 0u;
+        *Context = st->Vm[st->ActiveSlot].Context;
     return TRUE;
 }
 
@@ -5538,6 +5256,15 @@ static __forceinline ULONG AgxwG17rUmaTightTargetSlabs(LONG LiveSlabs)
 {
     return (LiveSlabs < 98304L) ? AGXW_G17R_UMA_PREWARM_LOAD_TARGET
                                 : AGXW_G17R_UMA_PREWARM_TIGHT_TARGET;
+}
+
+static __forceinline LONG AgxwG17rUmaInUseSlabs(AGXW_G17R_STATE *St)
+{
+    LONG liveNow = InterlockedCompareExchange(&St->UmaSlabsLive, 0, 0);
+    LONG availNow = InterlockedCompareExchange(&St->UmaAvailSlabs, 0, 0);
+    LONG retNow = InterlockedCompareExchange(&St->UmaRetirePending, 0, 0);
+    LONG freeNow = (availNow > 0 ? availNow : 0) + (retNow > 0 ? retNow : 0);
+    return (liveNow > freeNow) ? (liveNow - freeNow) : 0L;
 }
 
 static VOID AgxwG17rUmaFreeRaw(PMDL BackingMdl, PVOID RawBase, SIZE_T RawBytes, BOOLEAN AllocatedEx)
@@ -5928,9 +5655,11 @@ static AGXW_G17_UMA_CHUNK *AgxwG17rUmaAllocateChunkUnlocked(
     }
 
     /* Pre-zero newly allocated slabs here (outside DeviceLock on the prewarm
-     * path) so leasing under DeviceLock skips redundant zeroing. */
+     * path) so leasing under DeviceLock skips redundant zeroing. Clean and
+     * invalidate the cached slab lines to PoC so dirty zero lines cannot later
+     * evict over GPU-written shadow data on non-coherent UAT walks. */
     RtlZeroMemory(alignedCpu, usableBytes);
-    KeMemoryBarrier();
+    AgxwCleanInvalDcachePoc(alignedCpu, usableBytes);
 
     chunk->BackingMdl = backingMdl;
     chunk->RawBase = raw;
@@ -6103,6 +5832,7 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
     LONG lastLeased = 0;
     ULONG idleSecs = 0u;
     BOOLEAN allocFailed = FALSE;
+    BOOLEAN idleTrimmed = FALSE;
     ULONGLONG tightBackoffUntil = 0u;
 
     if (st == NULL || adapter == NULL)
@@ -6140,10 +5870,9 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
                 AgxwG17RenderFreePrewarmedUmaChunksUnlocked(deferredFree);
         }
 
-        if (!allocFailed &&
+        if (!allocFailed && !idleTrimmed &&
             InterlockedCompareExchange(&st->PowerSuspended, 0, 0) == 0 &&
-            InterlockedCompareExchange(&st->UmaSlabsLive, 0, 0) >=
-                AGXW_G17R_UMA_PREWARM_ACTIVATE_LIVE)
+            AgxwG17rUmaInUseSlabs(st) >= AGXW_G17R_UMA_PREWARM_ACTIVATE_LIVE)
         {
             while (!adapter->Stopping &&
                    InterlockedCompareExchange(&st->UmaPrewarmStop, 0, 0) == 0 &&
@@ -6153,6 +5882,7 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
                 LONG avail = InterlockedCompareExchange(&st->UmaAvailSlabs, 0, 0);
                 LONG ret = InterlockedCompareExchange(&st->UmaRetirePending, 0, 0);
                 LONG have = (avail > 0 ? avail : 0) + (ret > 0 ? ret : 0);
+                LONG inUse = (liveNow > have) ? (liveNow - have) : 0L;
                 ULONG tightTarget = AgxwG17rUmaTightTargetSlabs(liveNow);
                 ULONGLONG nowTime = KeQueryInterruptTime();
                 BOOLEAN inBackoff =
@@ -6165,6 +5895,9 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
                 AGXW_G17_UMA_CHUNK *head = NULL;
                 BOOLEAN committed = FALSE;
                 BOOLEAN fastExhausted = FALSE;
+
+                if (inUse < AGXW_G17R_UMA_PREWARM_ACTIVATE_LIVE)
+                    break;
 
                 if (inBackoff && have >= (LONG)tightTarget)
                     break;
@@ -6275,10 +6008,9 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
         if (InterlockedCompareExchangePointer(
                 (PVOID volatile *)&st->UmaDeferredFreeHead, NULL, NULL) != NULL)
             continue;
-        if (!allocFailed &&
+        if (!allocFailed && !idleTrimmed &&
             InterlockedCompareExchange(&st->PowerSuspended, 0, 0) == 0 &&
-            InterlockedCompareExchange(&st->UmaSlabsLive, 0, 0) >=
-                AGXW_G17R_UMA_PREWARM_ACTIVATE_LIVE)
+            AgxwG17rUmaInUseSlabs(st) >= AGXW_G17R_UMA_PREWARM_ACTIVATE_LIVE)
         {
             LONG liveChk = InterlockedCompareExchange(&st->UmaSlabsLive, 0, 0);
             LONG availChk = InterlockedCompareExchange(&st->UmaAvailSlabs, 0, 0);
@@ -6320,9 +6052,7 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
                         InterlockedCompareExchange(&st->UmaPrewarmStop, 0, 0) == 0 &&
                         !IsListEmpty(&st->UmaEmptyChunks))
                     {
-                        LONG liveNow = InterlockedCompareExchange(&st->UmaSlabsLive, 0, 0);
-                        LONG availNow = InterlockedCompareExchange(&st->UmaAvailSlabs, 0, 0);
-                        LONG inUse = (liveNow > availNow) ? (liveNow - availNow) : 0L;
+                        LONG inUse = AgxwG17rUmaInUseSlabs(st);
                         ULONG keepCap = (inUse < 512L) ? 256u : AGXW_G17R_UMA_POOL_IDLE_MAX;
 
                         while (st->UmaFreeCount > keepCap && !IsListEmpty(&st->UmaEmptyChunks))
@@ -6354,18 +6084,27 @@ static VOID AgxwG17rUmaPrewarmThreadProc(_In_ PVOID Context)
 
                     if (trimHead != NULL)
                         AgxwG17RenderFreePrewarmedUmaChunksUnlocked(trimHead);
+                    leasedNow = InterlockedCompareExchange(&st->UmaSlabsLeased, 0, 0);
+                    idleTrimmed = (leasedNow == lastLeased) ? TRUE : FALSE;
                 }
             }
             else
             {
                 idleSecs = 0u;
+                if (leasedNow != lastLeased)
+                    idleTrimmed = FALSE;
             }
             lastLeased = leasedNow;
         }
         else
         {
-            idleSecs = 0u;
-            lastLeased = InterlockedCompareExchange(&st->UmaSlabsLeased, 0, 0);
+            LONG leasedNow = InterlockedCompareExchange(&st->UmaSlabsLeased, 0, 0);
+            if (leasedNow != lastLeased)
+            {
+                idleSecs = 0u;
+                idleTrimmed = FALSE;
+                lastLeased = leasedNow;
+            }
         }
     }
 
@@ -6638,24 +6377,13 @@ VOID AgxwG17RenderFlushAsidLocked(PAGXW_ADAPTER Adapter, uint32_t Context)
     }
     if (st != NULL)
     {
-        const ULONG poolSize =
-            (st->TtbatPoolSize != 0u && st->TtbatPoolSize <= AGXW_TTBAT_POOL_MAX)
-                ? st->TtbatPoolSize
-                : 1u;
-        for (ULONG i = 0u; i < poolSize; i++)
-        {
-            if (st->TtbatPool[i].Resident &&
-                (Context == 0u || st->TtbatPool[i].HwContext == Context))
-                st->TtbatPool[i].LastTlbFlushSeq = st->PteChangeSeqGen;
-        }
         for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
         {
             if (!st->Vm[v].Assigned)
                 continue;
             if (Context == 0u ||
-                (st->SharedContext != 0u
-                     ? (st->Vm[v].TtbatPoolIdx >= 0 && st->Vm[v].Context == Context)
-                     : (st->Vm[v].Context == Context)))
+                (st->SharedContext != 0u ? (v == st->ActiveSlot && st->Vm[v].Context == Context)
+                                         : (st->Vm[v].Context == Context)))
                 st->Vm[v].LastTlbFlushSeq = st->PteChangeSeqGen;
         }
         if (st->UmaRetireHead != NULL &&
@@ -6678,15 +6406,6 @@ VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter)
         AgxwG17SessionTlbiAll();
     if (st != NULL)
     {
-        const ULONG poolSize =
-            (st->TtbatPoolSize != 0u && st->TtbatPoolSize <= AGXW_TTBAT_POOL_MAX)
-                ? st->TtbatPoolSize
-                : 1u;
-        for (ULONG i = 0u; i < poolSize; i++)
-        {
-            if (st->TtbatPool[i].Resident)
-                st->TtbatPool[i].LastTlbFlushSeq = st->PteChangeSeqGen;
-        }
         for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
         {
             if (st->Vm[v].Assigned)
@@ -6700,9 +6419,33 @@ VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter)
 }
 
 _Use_decl_annotations_
+VOID AgxwG17RenderNoteVmUatMutationLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    BOOLEAN matched = FALSE;
+    ULONG v;
+
+    if (st == NULL || Process == NULL)
+    {
+        AgxwBumpUatMutationGenerationLocked(Adapter);
+        return;
+    }
+    for (v = 1u; v < AGXW_G17R_SLOTS; v++)
+    {
+        if (!st->Vm[v].Assigned || st->Vm[v].Process != Process)
+            continue;
+        st->Vm[v].DirectRangeUatGen++;
+        matched = TRUE;
+    }
+    if (!matched)
+        AgxwBumpUatMutationGenerationLocked(Adapter);
+}
+
+_Use_decl_annotations_
 VOID AgxwG17RenderNotePteChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    BOOLEAN matched = FALSE;
     ULONG v;
 
     if (st == NULL)
@@ -6715,8 +6458,14 @@ VOID AgxwG17RenderNotePteChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
         if (!st->Vm[v].Assigned)
             continue;
         if (Process == NULL || st->Vm[v].Process == Process)
+        {
             st->Vm[v].LastPteChangeSeq = st->PteChangeSeqGen;
+            st->Vm[v].DirectRangeUatGen++;
+            matched = TRUE;
+        }
     }
+    if (Process != NULL && !matched)
+        AgxwBumpUatMutationGenerationLocked(Adapter);
 }
 
 uint64_t AgxwG17RenderVmUatGenLocked(PAGXW_ADAPTER Adapter, ULONG VmId)
@@ -6724,7 +6473,7 @@ uint64_t AgxwG17RenderVmUatGenLocked(PAGXW_ADAPTER Adapter, ULONG VmId)
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
     if (st == NULL || VmId == 0u || VmId >= AGXW_G17R_SLOTS || !st->Vm[VmId].Assigned)
         return 0u;
-    return st->Vm[VmId].LastPteChangeSeq;
+    return st->Vm[VmId].DirectRangeUatGen;
 }
 
 _Use_decl_annotations_
@@ -6745,36 +6494,10 @@ VOID AgxwG17RenderFlushTlbForRootLocked(PAGXW_ADAPTER Adapter, HANDLE Process,
         AgxwG17RenderNoteFlushTlb(Adapter);
         return;
     }
-    const ULONG poolSize =
-        (st->TtbatPoolSize != 0u && st->TtbatPoolSize <= AGXW_TTBAT_POOL_MAX)
-            ? st->TtbatPoolSize
-            : 1u;
-    for (ULONG i = 0u; i < poolSize; i++)
-    {
-        if (!st->TtbatPool[i].Resident || st->TtbatPool[i].Root != RootPhysical)
-            continue;
-        if (st->TtbatPool[i].Process != Process)
-        {
-            AgxwG17RenderNoteFlushTlb(Adapter);
-            return;
-        }
-        active_matched++;
-        active_ctx = st->TtbatPool[i].HwContext;
-        for (v = 1u; v < AGXW_G17R_SLOTS; v++)
-        {
-            const AGXW_G17R_VM *vm = &st->Vm[v];
-            if (vm->Assigned && vm->Published && vm->Root == RootPhysical &&
-                vm->Process == Process &&
-                vm->LastPteChangeSeq > st->TtbatPool[i].LastTlbFlushSeq)
-            {
-                dirty = TRUE;
-                break;
-            }
-        }
-    }
     for (v = 1u; v < AGXW_G17R_SLOTS; v++)
     {
         const AGXW_G17R_VM *vm = &st->Vm[v];
+        BOOLEAN is_active;
 
         if (!vm->Assigned || !vm->Published || vm->Root != RootPhysical)
             continue;
@@ -6784,6 +6507,14 @@ VOID AgxwG17RenderFlushTlbForRootLocked(PAGXW_ADAPTER Adapter, HANDLE Process,
             return;
         }
         matched++;
+        is_active = st->SharedContext != 0u ? (v == st->ActiveSlot) : TRUE;
+        if (is_active)
+        {
+            active_matched++;
+            active_ctx = vm->Context;
+            if (vm->LastPteChangeSeq > vm->LastTlbFlushSeq)
+                dirty = TRUE;
+        }
     }
     if (matched == 0u ||
         (st->ActiveSlot != 0u && st->ActiveRoot == RootPhysical && active_matched == 0u))
@@ -6897,13 +6628,14 @@ NTSTATUS AgxwG17RenderLeaseShadowPageEx(
     {
         LONG availAfter = InterlockedDecrement(&st->UmaAvailSlabs);
         LONG retNow = InterlockedCompareExchange(&st->UmaRetirePending, 0, 0);
+        LONG liveNow = InterlockedCompareExchange(&st->UmaSlabsLive, 0, 0);
         LONG haveNow = (availAfter > 0 ? availAfter : 0) + (retNow > 0 ? retNow : 0);
+        LONG inUseNow = (liveNow > haveNow) ? (liveNow - haveNow) : 0L;
         if (haveNow < (LONG)AGXW_G17R_UMA_PREWARM_LOW &&
             InterlockedCompareExchange(&st->UmaPrewarmRunning, 0, 0) != 0 &&
             InterlockedCompareExchange(&st->UmaPrewarmStop, 0, 0) == 0 &&
             InterlockedCompareExchange(&st->PowerSuspended, 0, 0) == 0 &&
-            InterlockedCompareExchange(&st->UmaSlabsLive, 0, 0) >=
-                AGXW_G17R_UMA_PREWARM_ACTIVATE_LIVE &&
+            inUseNow >= AGXW_G17R_UMA_PREWARM_ACTIVATE_LIVE &&
             InterlockedCompareExchange(&st->UmaPrewarmArmed, 1, 0) == 0)
         {
             (VOID)KeSetEvent(&st->UmaPrewarmEvent, IO_NO_INCREMENT, FALSE);
@@ -6918,7 +6650,7 @@ NTSTATUS AgxwG17RenderLeaseShadowPageEx(
     if (!slab->PreZeroed)
     {
         RtlZeroMemory(slab->AlignedCpu, AGXW_G17R_PAGE);
-        KeMemoryBarrier();
+        AgxwCleanInvalDcachePoc(slab->AlignedCpu, AGXW_G17R_PAGE);
     }
     slab->PreZeroed = FALSE;
     slab->CpuNext = NULL;
@@ -7020,7 +6752,11 @@ VOID AgxwG17RenderShadowReleased(PAGXW_ADAPTER Adapter)
 BOOLEAN AgxwG17RenderHasLiveShadowSlabs(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
-    return st != NULL && InterlockedCompareExchange(&st->UmaSlabsLive, 0, 0) > 0;
+
+    if (st == NULL)
+        return FALSE;
+    return InterlockedCompareExchange(&Adapter->AllocationNonPrimaryShadowBoundPages, 0, 0) > 0 ||
+           InterlockedCompareExchange(&st->ShadowLive, 0, 0) > 0;
 }
 
 /* ---- Submit (SubmitCommandVirtual, DeviceLock held, PASSIVE) ------------------------- */
@@ -7800,7 +7536,8 @@ static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Res
  * hardware refused, a TDR, a device whose work does not drain at destroy, a
  * VidMm change that cut a driver mapping under work in flight, a driver
  * object of work already in flight found unmapped, and a refused command
- * whose primary write set cannot be completed through the work that ran.
+ * whose submit's primary write set cannot be finished: work of it ran, and
+ * its retirement is not proven or the set fails to validate or complete.
  * AgxwLegacyGlobalLose=1 restores the old behaviour everywhere. */
 enum agxw_g17r_contain_site {
     AGXW_G17R_CONTAIN_HANDOFF = 1,    /* hand-off to the VM refused (TTBAT roots, rebind, objects) */
@@ -7859,47 +7596,93 @@ static AGXW_G17R_INFLIGHT_SLOT *AgxwG17rLastInflightOfFence(AGXW_G17R_VM *Vm, UI
         return NULL;
     for (uint32_t i = Vm->InflightCount; i > 0u; i--)
     {
-        const uint32_t idx = (Vm->InflightHead + i - 1u) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+        const uint32_t idx = (Vm->InflightHead + i - 1u) & (AGXW_G17R_MAX_INFLIGHT - 1u);
         if (Vm->InflightSlots[idx].Fence == Fence)
             return &Vm->InflightSlots[idx];
     }
     return NULL;
 }
 
-/* DeviceLock held, containment: the refused command's primary write set.
+/* DeviceLock held: the primary write set of the submit (Slot, Fence) that a
+ * refused command belongs to. A submit has one set and only its final command
+ * carries it: *Own when that is the refused command, else the entry of the
+ * same submit still queued behind it (the global queue under a shared
+ * context, else Vm's own). By reference, so that finishing the set clears the
+ * one place that owns it. Only *Own on the chips whose drain drops the queue
+ * of a broken VM (AgxwG17rIsV27Recoverable): the queued set is released
+ * there, and a set that fails to finish here would lose the adapter. */
+static AGXW_PRIMARY_WRITE_SET **AgxwG17rWritesOfFenceLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
+                                                            ULONG Slot, UINT Fence,
+                                                            AGXW_PRIMARY_WRITE_SET **Own)
+{
+    const BOOLEAN shared = St->SharedContext != 0u;
+    const ULONG count =
+        shared ? St->PendingCount : (Vm != NULL && Vm->Pending != NULL ? Vm->PendingCount : 0u);
+
+    if (*Own != NULL || AgxwG17rIsV27Recoverable(St->Boot))
+        return Own;
+    for (ULONG i = 0u; i < count; i++)
+    {
+        AGXW_G17R_PENDING_SUBMIT *p =
+            shared ? &St->PendingQueue[(St->PendingHead + i) % AGXW_G17R_PENDING_GLOBAL]
+                   : &Vm->Pending[(Vm->PendingHead + i) % AGXW_G17R_PENDING];
+        if (p->Slot == Slot && p->Fence == Fence && p->PrimaryWrites != NULL)
+            return &p->PrimaryWrites;
+    }
+    return Own;
+}
+
+/* DeviceLock held, containment: finish the primary write set of the refused
+ * command's submit (Slot, Fence), at its first refused command: the fence is
+ * reported completed from there on, so a set left for the final command would
+ * only be met after that report. Vm hosts the submit's work in flight; Own is
+ * the refused command's own set.
  * - Some command of the fence still in flight: the set rides on its newest
- *   generation (validated and published first if it was not) and completes
- *   when that retires, as a final command's would.
+ *   generation and completes when that retires, as a final command's would.
  * - Nothing of the fence ever reached the firmware (Ran FALSE): cancelled,
  *   as for a submit refused before publication.
- * - Otherwise (work of it ran and retired through a set never completed):
- *   FALSE, the caller loses the adapter as before; a cancel would skip the
- *   shadow copy-out and a quarantine stops CPU access adapter-wide. */
-static BOOLEAN AgxwG17rContainWritesLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UINT Fence,
-                                           BOOLEAN Ran, AGXW_PRIMARY_WRITE_SET **Set)
+ * - Otherwise all of it that ran has retired: with the job's retirement
+ *   proven the set completes now, the step a final command's retirement takes.
+ * A set not published yet is validated and published first. One that names a
+ * standard primary was published with command 0, so this never copies the CPU
+ * contents over what the GPU wrote.
+ * FALSE when that fails: the set stays where it is and the caller loses the
+ * adapter; a cancel would skip the shadow copy-out and a quarantine stops CPU
+ * access adapter-wide. */
+static BOOLEAN AgxwG17rContainWritesLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
+                                           UINT Fence, BOOLEAN Ran, AGXW_PRIMARY_WRITE_SET **Own)
 {
+    AGXW_PRIMARY_WRITE_SET **set = AgxwG17rWritesOfFenceLocked(St, Vm, Slot, Fence, Own);
     AGXW_G17R_INFLIGHT_SLOT *last;
 
-    if (Set == NULL || *Set == NULL)
+    if (*set == NULL)
         return TRUE;
     last = AgxwG17rLastInflightOfFence(Vm, Fence);
+    if (last == NULL && !Ran)
+    {
+        if (AgxwPrimaryWritesPublished(*set))
+            return FALSE;
+        AgxwPrimaryWritesCancelLocked(St->Adapter, set);
+        return TRUE;
+    }
     if (last != NULL)
     {
         if (last->PrimaryWrites != NULL)
             return FALSE;
-        if (!AgxwPrimaryWritesPublished(*Set))
-        {
-            if (!NT_SUCCESS(AgxwPrimaryWritesValidateLocked(St->Adapter, *Set, TRUE)))
-                return FALSE;
-            AgxwPrimaryWritesPublishedLocked(*Set);
-        }
-        last->PrimaryWrites = *Set;
-        *Set = NULL;
-        return TRUE;
     }
-    if (Ran || AgxwPrimaryWritesPublished(*Set))
+    else if (Vm == NULL || Vm->InflightCount != 0u ||
+             !agxw_g17_job_retirement_proven(St->SharedContext != 0u ? St->SharedJob : Vm->Job))
         return FALSE;
-    AgxwPrimaryWritesCancelLocked(St->Adapter, Set);
+    if (!AgxwPrimaryWritesPublished(*set))
+    {
+        if (!NT_SUCCESS(AgxwPrimaryWritesValidateLocked(St->Adapter, *set, TRUE)))
+            return FALSE;
+        AgxwPrimaryWritesPublishedLocked(*set);
+    }
+    if (last == NULL)
+        return NT_SUCCESS(AgxwPrimaryWritesCompleteLocked(St->Adapter, set));
+    last->PrimaryWrites = *set;
+    *set = NULL;
     return TRUE;
 }
 
@@ -7948,6 +7731,8 @@ static BOOLEAN AgxwG17rFenceRanLocked(const AGXW_G17R_VM *Vm, UINT Fence)
  * the firmware queues and GPU DMA are completely drained & idle. Unlike
  * AgxwG17rDropOutstanding, this NEVER halts or powers off the GPU and NEVER
  * sets St->Lost. Preserves any fence already marked AGXW_VM_G17_FENCE_FAULTED.
+ * A queued set is released through PrimaryWrites alone: PrepPrimaryWrites of
+ * command 0 only names the set its submit's final entry owns.
  */
 static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll, ULONG FaultSlot)
 {
@@ -7961,7 +7746,7 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
                 ULONG idx = (St->PendingHead + i) % AGXW_G17R_PENDING_GLOBAL;
                 AGXW_G17R_PENDING_SUBMIT *p = &St->PendingQueue[idx];
                 AgxwPrimaryWritesCancelLocked(St->Adapter, &p->PrimaryWrites);
-                AgxwPrimaryWritesCancelLocked(St->Adapter, &p->PrepPrimaryWrites);
+                p->PrepPrimaryWrites = NULL;
             }
             St->PendingHead = 0u;
             St->PendingCount = 0u;
@@ -7980,7 +7765,7 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
                 if (src->Slot == FaultSlot)
                 {
                     AgxwPrimaryWritesCancelLocked(St->Adapter, &src->PrimaryWrites);
-                    AgxwPrimaryWritesCancelLocked(St->Adapter, &src->PrepPrimaryWrites);
+                    src->PrepPrimaryWrites = NULL;
                 }
                 else
                 {
@@ -8029,7 +7814,7 @@ static VOID AgxwG17rDropAfterRecoveryLocked(AGXW_G17R_STATE *St, BOOLEAN DropAll
             for (ULONG p = 0; p < AGXW_G17R_PENDING; p++)
             {
                 AgxwPrimaryWritesCancelLocked(St->Adapter, &St->Vm[v].Pending[p].PrimaryWrites);
-                AgxwPrimaryWritesCancelLocked(St->Adapter, &St->Vm[v].Pending[p].PrepPrimaryWrites);
+                St->Vm[v].Pending[p].PrepPrimaryWrites = NULL;
             }
         }
         St->Vm[v].PendingCount = 0u;
@@ -8538,7 +8323,6 @@ static NTSTATUS AgxwG17rVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UL
         return STATUS_INVALID_PARAMETER;
     }
     wrapper->State = St;
-    wrapper->Vm = Vm;
     wrapper->Process = Vm->Process;
     ops.context = wrapper;
     agxw_kernel_uat_init(&wrapper->Mapper, &ops);
@@ -8606,81 +8390,19 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
             Vm->PoolsAliased && Vm->ObjectsVerified &&
             St->SharedObjectCount != 0u &&
             Vm->VerifiedObjectCount == St->SharedObjectCount;
-        const BOOLEAN multiSlot = (St->TtbatPoolSize > 1u);
-        BOOLEAN publishedEarly = FALSE;
 
-        /* Step 1 (H1, H2, H5 + G3.1):
-         * - Single-slot (M5): slow path retracts outgoing active VM before UAT rebind;
-         *   fast path replaces slot 5 below.
-         * - Multi-slot LRU pool (G14v27/G15/G16X/G18):
-         *   * On fastHandoff, resolve/publish Vm's resident TTBAT pool slot FIRST
-         *     (ZERO TTBAT write & ZERO TLBI on resident hit!) so jvm.context passes
-         *     Vm's exact resident hardware ASID directly to agxw_g17_job_handoff_fast.
-         *   * On slow handoff (mutating UAT), retract ONLY Vm's own pool slot if
-         *     already resident (leaving all other resident VMs hot!) and select the
-         *     target pool slot's HwContext before agxw_g17_job_handoff maps UAT. */
-        if (multiSlot && fastHandoff)
+        /* Step 1 (H1, H2, H5): on the slow path that mutates UAT entries,
+         * retract outgoing VM to EmptyRoot before rebind. On the verified fast
+         * path (zero UAT mutations, GPU idle), replace_context switches TTBAT
+         * directly in one hardware transaction + TLBI ASIDE1OS below. */
+        if (!fastHandoff && St->ActiveSlot != 0u && St->ActiveSlot != Slot)
         {
-            ULONG prevSlot = St->ActiveSlot;
-            if (prevSlot != 0u && prevSlot < AGXW_VM_CONTEXT_COUNT && prevSlot != Slot)
-            {
-                const AGXW_G17R_VM *prevVm = &St->Vm[prevSlot];
-                if (prevVm->Process != NULL && prevVm->Process == Vm->Process)
-                    (VOID)InterlockedIncrement(&St->HoSameProc);
-                else
-                {
-                    ULONG fromPid = (ULONG)(ULONG_PTR)AgxwProcessOwnerPidLocked(St->Adapter, prevVm->Process);
-                    ULONG toPid = (ULONG)(ULONG_PTR)AgxwProcessOwnerPidLocked(St->Adapter, Vm->Process);
-                    (VOID)InterlockedIncrement(&St->HoDiffProc);
-                    (VOID)InterlockedExchange(&St->HoLastFromPid, (LONG)fromPid);
-                    (VOID)InterlockedExchange(&St->HoLastToPid, (LONG)toPid);
-                }
-            }
-            result = AgxwG17rPublishActiveLocked(St, Slot, Ddi, where);
+            result = AgxwG17rRetractActiveLocked(St, Ddi, where);
             if (result != 0)
             {
-                if (result == AGXW_G17_BOOT_ERR_ARGUMENT && AgxwG17rContainableLocked(St, job))
-                {
-                    Vm->JobBroken = TRUE;
-                    return STATUS_INVALID_PARAMETER;
-                }
                 if (Lost != NULL)
                     *Lost = TRUE;
                 return STATUS_DEVICE_HARDWARE_ERROR;
-            }
-            publishedEarly = TRUE;
-        }
-        else if (!fastHandoff)
-        {
-            if (multiSlot)
-            {
-                ULONG targetPoolIdx = 0u;
-                BOOLEAN alreadyRes = FALSE;
-                if (Vm->TtbatPoolIdx >= 0)
-                {
-                    result = AgxwG17rRetractVmIfSolePoolOwnerLocked(St, Slot, Ddi, where);
-                    if (result != 0)
-                    {
-                        if (Lost != NULL)
-                            *Lost = TRUE;
-                        return STATUS_DEVICE_HARDWARE_ERROR;
-                    }
-                }
-                if (AgxwG17rSelectPoolSlotLocked(St, Vm, &targetPoolIdx, &alreadyRes))
-                {
-                    Vm->Context = St->TtbatPool[targetPoolIdx].HwContext;
-                    AgxwG17rBuildVmTtb(St, Vm, Vm->Root, Vm->Context, Vm->Ttb);
-                }
-            }
-            else if (St->ActiveSlot != 0u && St->ActiveSlot != Slot)
-            {
-                result = AgxwG17rRetractActiveLocked(St, Ddi, where);
-                if (result != 0)
-                {
-                    if (Lost != NULL)
-                        *Lost = TRUE;
-                    return STATUS_DEVICE_HARDWARE_ERROR;
-                }
             }
         }
         /* Step 2 (H4, H6): rebind/alias pools without scrubbing firmware counters. */
@@ -8696,6 +8418,7 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
         {
             Vm->ObjectsVerified = FALSE;
             Vm->VerifiedObjectCount = 0u;
+            AgxwG17rClearDriverPdeSnapLocked(Vm);
             AgxwG17rMarkIdleBrokenLocked(St, Vm, Slot, Ddi, where);
             AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_HANDOFF, result, where, job->handoff_detail);
             return STATUS_INVALID_PARAMETER;
@@ -8739,45 +8462,43 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
             St->SharedObjectCount = Vm->ObjectCount;
             AgxwG17rCaptureDriverPdesLocked(St, Vm);
         }
-        /* Step 3 (H1, H2): publish incoming VM root + TLBI ASIDE1OS when not
-         * already published on the fast multi-slot path above. */
-        if (!publishedEarly)
+    }
+    /* Step 3 (H1, H2): publish incoming VM root + TLBI ASIDE1OS. */
+    {
+        ULONG prevSlot = St->ActiveSlot;
+        if (prevSlot != 0u && prevSlot < AGXW_VM_CONTEXT_COUNT && prevSlot != Slot)
         {
-            ULONG prevSlot = St->ActiveSlot;
-            if (prevSlot != 0u && prevSlot < AGXW_VM_CONTEXT_COUNT && prevSlot != Slot)
+            const AGXW_G17R_VM *prevVm = &St->Vm[prevSlot];
+            if (prevVm->Process != NULL && prevVm->Process == Vm->Process)
             {
-                const AGXW_G17R_VM *prevVm = &St->Vm[prevSlot];
-                if (prevVm->Process != NULL && prevVm->Process == Vm->Process)
-                {
-                    (VOID)InterlockedIncrement(&St->HoSameProc);
-                }
-                else
-                {
-                    ULONG fromPid = (ULONG)(ULONG_PTR)AgxwProcessOwnerPidLocked(St->Adapter, prevVm->Process);
-                    ULONG toPid = (ULONG)(ULONG_PTR)AgxwProcessOwnerPidLocked(St->Adapter, Vm->Process);
-                    (VOID)InterlockedIncrement(&St->HoDiffProc);
-                    (VOID)InterlockedExchange(&St->HoLastFromPid, (LONG)fromPid);
-                    (VOID)InterlockedExchange(&St->HoLastToPid, (LONG)toPid);
-                }
+                (VOID)InterlockedIncrement(&St->HoSameProc);
             }
-            result = AgxwG17rPublishActiveLocked(St, Slot, Ddi, where);
-            if (result != 0)
+            else
             {
-                /* Containment: ARGUMENT is the incoming VM's own roots, refused
-                 * before the handoff lock or any TTBAT write; the GPU is idle
-                 * (handoff_ready) and TTBAT still names the outgoing VM or the empty
-                 * root, so the job can go to any other VM. Lock timeouts, readback
-                 * mismatches and an unusable session are the hardware's: lost. */
-                if (result == AGXW_G17_BOOT_ERR_ARGUMENT && AgxwG17rContainableLocked(St, job))
-                {
-                    Vm->JobBroken = TRUE;
-                    return STATUS_INVALID_PARAMETER;
-                }
-                if (Lost != NULL)
-                    *Lost = TRUE;
-                return STATUS_DEVICE_HARDWARE_ERROR;
+                ULONG fromPid = (ULONG)(ULONG_PTR)AgxwProcessOwnerPidLocked(St->Adapter, prevVm->Process);
+                ULONG toPid = (ULONG)(ULONG_PTR)AgxwProcessOwnerPidLocked(St->Adapter, Vm->Process);
+                (VOID)InterlockedIncrement(&St->HoDiffProc);
+                (VOID)InterlockedExchange(&St->HoLastFromPid, (LONG)fromPid);
+                (VOID)InterlockedExchange(&St->HoLastToPid, (LONG)toPid);
             }
         }
+    }
+    result = AgxwG17rPublishActiveLocked(St, Slot, Ddi, where);
+    if (result != 0)
+    {
+        /* Containment: ARGUMENT is the incoming VM's own roots, refused
+         * before the handoff lock or any TTBAT write; the GPU is idle
+         * (handoff_ready) and TTBAT still names the outgoing VM or the empty
+         * root, so the job can go to any other VM. Lock timeouts, readback
+         * mismatches and an unusable session are the hardware's: lost. */
+        if (result == AGXW_G17_BOOT_ERR_ARGUMENT && AgxwG17rContainableLocked(St, job))
+        {
+            Vm->JobBroken = TRUE;
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (Lost != NULL)
+            *Lost = TRUE;
+        return STATUS_DEVICE_HARDWARE_ERROR;
     }
     St->LastPublishedSlot = 0u;
     switches = InterlockedIncrement(&St->HandOffSwitches);
@@ -9010,7 +8731,7 @@ static VOID AgxwG17rSyncG14ObjectsLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, 
             continue;
         St->Vm[v].ObjectsVerified = FALSE;
         St->Vm[v].VerifiedObjectCount = 0u;
-        St->Vm[v].DriverPdeSnapValid = FALSE;
+        AgxwG17rClearDriverPdeSnapLocked(&St->Vm[v]);
     }
     AgxwG17rCaptureDriverPdesLocked(St, Vm);
 }
@@ -9129,20 +8850,16 @@ static NTSTATUS AgxwG17rColdRestartLocked(AGXW_G17R_STATE *St)
         AGXW_G17R_VM *vm = &St->Vm[v];
 
         AgxwG17rFreeVmMapperLocked(St, vm);
-        vm->TtbatPoolIdx = -1;
-        vm->Context = St->SharedContext;
         vm->Job = NULL;
         vm->PoolsAliased = FALSE;
         vm->ObjectsVerified = FALSE;
         vm->VerifiedObjectCount = 0u;
         vm->ObjectCount = 0u;
-        vm->DriverPdeSnapValid = FALSE;
-        vm->DriverMidCount = 0u;
+        AgxwG17rClearDriverPdeSnapLocked(vm);
         vm->Ordinal = 0u;
         vm->FirstGeneration = 0u;
         vm->RanFenceValid = FALSE;
     }
-    AgxwG17rInitTtbatPoolLocked(St);
     St->SharedObjectCount = 0u;
     St->SharedJob = NULL;
     St->SharedJobOwner = 0u;
@@ -9322,11 +9039,9 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
                 if (v == Slot)
                     continue;
                 St->Vm[v].ObjectsVerified = FALSE;
+                AgxwG17rClearDriverPdeSnapLocked(&St->Vm[v]);
                 if (!prefixUnchanged)
-                {
                     St->Vm[v].VerifiedObjectCount = 0u;
-                    St->Vm[v].DriverPdeSnapValid = FALSE;
-                }
             }
             Vm->ObjectCount = newCount;
             /* Containment: nothing of this command reached the firmware and
@@ -10317,18 +10032,22 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                     return status;
                 ownsPreEpoch = TRUE;
             }
-            BOOLEAN syncExplicit =
+            uint32_t syncFlags =
                 (Private != NULL &&
                  PrivateBytes >= sizeof(struct agxw_submit_private) &&
-                 Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
-                 (Private->flags & AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS) != 0u)
+                 Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6)
+                    ? (Private->flags & AGXW_SUBMIT_V6_SYNC_FLAGS_MASK)
+                    : 0u;
+            BOOLEAN syncExplicit =
+                (syncFlags & (AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS |
+                              AGXW_SUBMIT_SYNC_EXPLICIT_ONLY)) != 0u
                     ? TRUE
                     : FALSE;
             {
-                if (syncExplicit)
+                if (syncFlags != 0u)
                     (VOID)InterlockedIncrement64(&Adapter->ShadowCopyInSyncExplicitHits);
                 status = AgxwSyncAllCpuAuthShadowsForGpuLocked(
-                    Adapter, VmId, syncExplicit);
+                    Adapter, VmId, syncFlags);
                 /* When G17PrimaryWriteContract is active, AgxwPrimaryWritesAcquireLocked
                  * below walks and syncs all v6 read_ranges (including explicit_cpu_sync
                  * allocations) within this same shadow copy epoch; CDM/VDM/scissor/dbias/
@@ -10846,7 +10565,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 AGXW_G17R_INFLIGHT_SLOT *lastRan =
                     publishedAny ? AgxwG17rLastInflightOfFence(pubHostVm, SubmissionFenceId) : NULL;
                 if (!lost && lastRan != NULL && AgxwG17rContainableLocked(st, pubHostVm->Job) &&
-                    AgxwG17rContainWritesLocked(st, pubHostVm, SubmissionFenceId, TRUE, &primaryWrites))
+                    AgxwG17rContainWritesLocked(st, pubHostVm, VmId, SubmissionFenceId, TRUE,
+                                                &primaryWrites))
                 {
                     int dbStatus = 0;
                     if (deferJob != NULL)
@@ -11042,7 +10762,7 @@ VOID AgxwG17RenderPageTableChangedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, 
         {
             vm->ObjectsVerified = FALSE;
             vm->VerifiedObjectCount = 0u;
-            vm->DriverPdeSnapValid = FALSE;
+            AgxwG17rClearDriverPdeSnapLocked(vm);
         }
         /* A11: a job not yet rebound to this VM has no objects under it. */
         if (!vm->Assigned || vm->Process != Process || vm->Job == NULL || vm->JobBroken ||
@@ -11163,6 +10883,7 @@ VOID AgxwG17RenderNoteLeafSkip(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Skip
             {
                 st->Vm[v].ObjectsVerified = FALSE;
                 st->Vm[v].VerifiedObjectCount = 0u;
+                AgxwG17rClearDriverPdeSnapLocked(&st->Vm[v]);
             }
         }
     }
@@ -11847,8 +11568,8 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         }
         /* Containment: a refusal (not lost) of one VM's queued command. */
         if (!lost && AgxwG17rContainableLocked(St, vm->Job) &&
-            AgxwG17rContainWritesLocked(St, vm, p->Fence, AgxwG17rFenceRanLocked(ownerVm, p->Fence),
-                                        &primaryWrites))
+            AgxwG17rContainWritesLocked(St, vm, pSlot, p->Fence,
+                                        AgxwG17rFenceRanLocked(ownerVm, p->Fence), &primaryWrites))
         {
             int dbStatus = 0;
             if (deferJob != NULL)
@@ -11933,8 +11654,9 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
         if (nextVm != NULL && nextVm->JobBroken &&
             (AgxwG17rIsV27Recoverable(St->Boot) || nextVm->Recovered))
         {
+            /* prepPrimary only names the set the submit's final entry owns,
+             * still queued behind: released there, once. */
             AgxwPrimaryWritesCancelLocked(St->Adapter, &primaryWrites);
-            AgxwPrimaryWritesCancelLocked(St->Adapter, &prepPrimary);
             if (f != NULL && f->state != AGXW_VM_G17_FENCE_FAULTED)
                 f->state = AGXW_VM_G17_FENCE_DROPPED;
             continue;
@@ -12009,11 +11731,12 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
         }
         /* Containment: a hand-off or publication refused for one VM's queued
          * command (not lost). Nothing is in flight (InflightSlot == 0), so
-         * its fence completes at once; its prep set, if any, is owned by the
-         * fence's final entry. A VM that is gone (NULL, unassigned) only
-         * drops the command. */
+         * its write set, found in the fence's final entry when it is not its
+         * own (prepPrimary only names that one), is finished and its fence
+         * completes at once. A VM that is gone (NULL, unassigned) only drops
+         * the command. */
         if (!lost && AgxwG17rContainableLocked(St, St->SharedJob) &&
-            AgxwG17rContainWritesLocked(St, nextVm, p->Fence,
+            AgxwG17rContainWritesLocked(St, nextVm, nextSlot, p->Fence,
                                         AgxwG17rFenceRanLocked(nextVm, p->Fence), &primaryWrites))
         {
             AgxwG17rContainLocked(St, nextVm != NULL && nextVm->Assigned ? nextVm : NULL,
@@ -12414,8 +12137,8 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
         }
         /* Containment, as at the cross-VM drain. */
         if (!lost && AgxwG17rContainableLocked(St, vm->Job) &&
-            AgxwG17rContainWritesLocked(St, vm, p->Fence, AgxwG17rFenceRanLocked(vm, p->Fence),
-                                        &primaryWrites))
+            AgxwG17rContainWritesLocked(St, vm, Slot, p->Fence,
+                                        AgxwG17rFenceRanLocked(vm, p->Fence), &primaryWrites))
         {
             AgxwG17rContainLocked(St, vm, Slot, AGXW_G17_DDI_SERVICE,
                                   AGXW_G17R_CONTAIN_VM_PENDING, (LONG)status, p->Fence, TRUE);
