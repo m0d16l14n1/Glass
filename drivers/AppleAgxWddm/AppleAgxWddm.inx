@@ -3475,7 +3475,9 @@ Provider    = %ProviderString%
 ; VM's DirectReadRangeCache or AcquiredUatGeneration; and gate
 ; UmaPrewarmThreadProc on actually in-use UMA slabs plus an idle-trim latch to
 ; stop the 192 MiB allocate/trim thrash loop.
-DriverVer   = 12/26/2026,0.1.985.0
+; 0.1.986.0: grow the TVB in 16 MiB MDL-safe steps and track BufferInitPending
+; until a submission carrying an InitBuffer is published.
+DriverVer   = 12/26/2026,0.1.986.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
