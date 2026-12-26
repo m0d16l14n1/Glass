@@ -190,6 +190,7 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
     ren->MixBufferFrames = NTASI_MCA_RENDER_PERIOD_FRAMES;
     ren->StereoBuffer = ren->MixBuffer + (SIZE_T)NTASI_MCA_RENDER_PERIOD_FRAMES *
                                              desc->channels;
+    ntasi_mca_xover_reset(&ren->Xover);
 
     status = AppleMcaDmaConfigureRender(Adapter, ren, auth);
     if (!NT_SUCCESS(status)) {
@@ -262,6 +263,7 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
 
         status = AppleMcaAmpOutputEnableAll(Adapter, auth);
         if (!NT_SUCCESS(status)) {
+            (VOID)AppleMcaAmpOutputDisableAll(Adapter);
             AppleMcaSafetySetOutputActive(Adapter, FALSE);
             Adapter->Telemetry.RenderStatus = status;
             goto fail;
@@ -821,8 +823,8 @@ VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
         return;
     }
 
-    if (ntasi_mca_render_map_stereo_to_amps(
-            stereo, NTASI_MCA_RENDER_PERIOD_FRAMES, Ren->MixBuffer,
+    if (ntasi_mca_render_map_stereo_to_amps_xover(
+            &Ren->Xover, stereo, NTASI_MCA_RENDER_PERIOD_FRAMES, Ren->MixBuffer,
             (size_t)Ren->MixBufferFrames * Ren->Desc->channels) !=
         NTASI_MCA_RENDER_OK) {
         RtlZeroMemory((PUCHAR)Ren->BufferVa + Offset, period_bytes);
@@ -894,7 +896,12 @@ VOID AppleMcaRenderRefillLocked(PNTASI_MCA_ADAPTER Adapter)
         return;
     }
 
-    for (k = 0; k < periods; k++) {
+    for (k = 0; k < periods && ren->Ring.queued < NTASI_MCA_RENDER_MAX_INFLIGHT; k++) {
+        if (!NT_SUCCESS(AppleMcaDmaQueueRenderPeriod(Adapter, ren))) {
+            break;
+        }
+    }
+    while (ren->Ring.queued < NTASI_MCA_RENDER_MAX_INFLIGHT && !ren->Ring.faulted) {
         if (!NT_SUCCESS(AppleMcaDmaQueueRenderPeriod(Adapter, ren))) {
             break;
         }
@@ -928,7 +935,12 @@ VOID AppleMcaHeadphoneRefillLocked(PNTASI_MCA_ADAPTER Adapter)
         return;
     }
 
-    for (k = 0; k < periods; k++) {
+    for (k = 0; k < periods && ren->Ring.queued < NTASI_MCA_RENDER_MAX_INFLIGHT; k++) {
+        if (!NT_SUCCESS(AppleMcaDmaQueueRenderPeriod(Adapter, ren))) {
+            break;
+        }
+    }
+    while (ren->Ring.queued < NTASI_MCA_RENDER_MAX_INFLIGHT && !ren->Ring.faulted) {
         if (!NT_SUCCESS(AppleMcaDmaQueueRenderPeriod(Adapter, ren))) {
             break;
         }

@@ -34,6 +34,8 @@
 #include "../AppleDcp/AppleDcpDptxCore.h"
 #include "../AppleDcp/AppleDcpAvAudioCore.h"
 #include "../../common/dcp/AppleDcpExtBridge.h"
+#include "../../include/AppleSocSleepGate.h"
+#include "AppleDisplayExtSleepCore.h"
 
 #define DISPEXT_TAG 'txED'
 
@@ -81,10 +83,12 @@
 
 #define DISPEXT_DART_PAGE_SIZE      0x4000u
 #define DISPEXT_OOL_BUF_SIZE        0x4000u
-/* The sink's audio formats come in one 32 KiB reply. */
-#define DISPEXT_AV_BUF_SIZE         0x10000u
-#define DISPEXT_AV_MSG_SIZE         0x11000u /* the largest call in its message framing */
-#define DISPEXT_AV_ELEMENTS_MAX     0x8000u
+/* Standard monitors fit in 32 KiB; multi-format HDMI TVs/AVRs can exceed 100 KiB. */
+#define DISPEXT_AV_BUF_SIZE         0x40000u
+#define DISPEXT_AV_MSG_SIZE         0x41000u /* the largest call in its message framing */
+#define DISPEXT_AV_ELEMENTS_INIT    0x8000u
+#define DISPEXT_AV_ELEMENTS_MED     0x20000u
+#define DISPEXT_AV_ELEMENTS_MAX     0x3C000u
 #define DISPEXT_AV_QUEUE_LEN        8u
 #define DISPEXT_AV_REPLY_MAX        (ASI_DCP_AV_FRAG_BODY_MAX - 16u)
 #define DISPEXT_AV_CALL_TIMEOUT_MS  3000ULL
@@ -326,7 +330,6 @@ typedef struct _DISPEXT_CONTEXT {
     uint32_t AvAudioLastLinkOp;
     uint32_t AvAudioLastLinkReply;
     uint32_t AvAudioQueryState;
-
     /* Background worker thread */
     PKTHREAD WorkerThread;
     KEVENT   StopEvent;
@@ -349,7 +352,18 @@ typedef struct _DISPEXT_CONTEXT {
     BOOLEAN   BootTried;         /* the one firmware boot was used */
     BOOLEAN   BootFailed;
     ULONGLONG HpdLowSinceMs;
+
+    /* This slot's hardware was used since its last power loss, so its firmware may be running. */
+    BOOLEAN   HardwareUsed;
+
+    /* SoC sleep state for this slot (dcpext0/1, AppleDisplayExtSleepCore.h). Worker is sole owner. */
+    APPLE_SOC_SLEEP_MEMBER  SleepMember; /* Role = COUNT until the ADT showed the slot (D8) */
+    struct ntasi_dext_sleep SleepCore;
+    uint32_t                SleepVotes;  /* holds that voted with a generation */
 } DISPEXT_CONTEXT, *PDISPEXT_CONTEXT;
+
+/* The gate has a role for dcpext0 and dcpext1 (AppleSocSleepGate.h). */
+#define DISPEXT_SLEEP_SLOTS 2u
 
 /* One dcpext slot of the live ADT, bus addresses translated */
 typedef struct _DISPEXT_RESOLVED_SLOT {
@@ -397,6 +411,11 @@ typedef struct _DISPEXT_DEVICE {
     volatile LONG    DisplayOff;          /* console display state */
     BOOLEAN          ParkedForSleep;      /* D0Exit stopped the workers, D0Entry restarts them */
     BOOLEAN          ParkedForHibernate;
+
+    /* SoC sleep (D11: DcpExtSocSleep=1 in the service's Parameters key, default off) */
+    BOOLEAN          SleepEnabled;
+    PCALLBACK_OBJECT SleepGateObject;
+    PVOID            SleepGateRegistration;
 
     DISPEXT_CONTEXT  Engine[DISPEXT_ENGINE_COUNT];
 } DISPEXT_DEVICE, *PDISPEXT_DEVICE;
@@ -512,6 +531,62 @@ static uint32_t DispExtMbpsToRateEnum(uint32_t Mbps)
     return ASI_DCPDPTX_LINK_RATE_HBR2;
 }
 
+#define DISPEXT_ALLOC_KIND_CONTIG       0ULL
+#define DISPEXT_ALLOC_KIND_SINGLE_MDL   1ULL
+#define DISPEXT_ALLOC_KIND_CHUNKED_MDL  2ULL
+#define DISPEXT_SMALL_CONTIG_LIMIT      (256u * 1024u)
+
+typedef struct _DISPEXT_ALLOC_BACKING {
+    uint64_t            Kind;
+    MEMORY_CACHING_TYPE CacheType;
+    PMDL                Mdl;
+    PVOID               MappedVa;
+    PVOID              *Chunks;
+    SIZE_T             *ChunkSizes;
+    size_t              ChunkCount;
+} DISPEXT_ALLOC_BACKING;
+
+static VOID DispExtFreeBacking(_In_opt_ DISPEXT_ALLOC_BACKING *Backing)
+{
+    size_t i;
+
+    if (Backing == NULL) {
+        return;
+    }
+    if (Backing->Kind == DISPEXT_ALLOC_KIND_SINGLE_MDL) {
+        if (Backing->MappedVa != NULL && Backing->Mdl != NULL) {
+            MmUnmapLockedPages(Backing->MappedVa, Backing->Mdl);
+        }
+        if (Backing->Mdl != NULL) {
+            MmFreePagesFromMdl(Backing->Mdl);
+            ExFreePool(Backing->Mdl);
+        }
+    } else if (Backing->Kind == DISPEXT_ALLOC_KIND_CHUNKED_MDL) {
+        if (Backing->MappedVa != NULL && Backing->Mdl != NULL) {
+            MmUnmapLockedPages(Backing->MappedVa, Backing->Mdl);
+        }
+        if (Backing->Mdl != NULL) {
+            IoFreeMdl(Backing->Mdl);
+        }
+        if (Backing->Chunks != NULL) {
+            for (i = 0; i < Backing->ChunkCount; i++) {
+                if (Backing->Chunks[i] != NULL) {
+                    SIZE_T sz = (Backing->ChunkSizes != NULL && Backing->ChunkSizes[i] != 0)
+                        ? Backing->ChunkSizes[i]
+                        : DISPEXT_DART_PAGE_SIZE;
+                    MmFreeContiguousMemorySpecifyCache(
+                        Backing->Chunks[i], sz, Backing->CacheType);
+                }
+            }
+            ExFreePoolWithTag(Backing->Chunks, DISPEXT_TAG);
+        }
+        if (Backing->ChunkSizes != NULL) {
+            ExFreePoolWithTag(Backing->ChunkSizes, DISPEXT_TAG);
+        }
+    }
+    ExFreePoolWithTag(Backing, DISPEXT_TAG);
+}
+
 static int DispExtAllocContigPages(
     _In_ size_t Size,
     _In_ MEMORY_CACHING_TYPE CacheType,
@@ -524,14 +599,8 @@ static int DispExtAllocContigPages(
     PHYSICAL_ADDRESS High;
     PHYSICAL_ADDRESS Boundary = { 0 };
     size_t Rounded;
-    size_t AllocSize;
     size_t Pages;
-    uint8_t *RawVa;
-    uint8_t *AlignedVa;
     uint64_t *PhysArr;
-    uint64_t RawPa;
-    uint64_t AlignedPa;
-    size_t Offset;
     size_t i;
 
     High.QuadPart = -1LL;
@@ -539,40 +608,236 @@ static int DispExtAllocContigPages(
     if (Rounded == 0) {
         Rounded = DISPEXT_DART_PAGE_SIZE;
     }
+    if (Rounded > (size_t)MAXULONG) {
+        return -1;
+    }
     Pages = Rounded / DISPEXT_DART_PAGE_SIZE;
-    /* Over-allocate by 16 KiB so we can always align physical address to 16 KiB DART page boundary */
-    AllocSize = Rounded + DISPEXT_DART_PAGE_SIZE;
 
-    RawVa = (uint8_t *)MmAllocateContiguousMemorySpecifyCache(
-        AllocSize, Low, High, Boundary, CacheType);
-    if (RawVa == NULL) {
-        return -1;
+    /* Fast path for small RTKit/AFK/DPTX control buffers: single contiguous allocation */
+    if (Rounded <= DISPEXT_SMALL_CONTIG_LIMIT) {
+        size_t AllocSize = Rounded + DISPEXT_DART_PAGE_SIZE;
+        uint8_t *RawVa = (uint8_t *)MmAllocateContiguousMemorySpecifyCache(
+            AllocSize, Low, High, Boundary, CacheType);
+        if (RawVa != NULL) {
+            uint64_t RawPa = (uint64_t)MmGetPhysicalAddress(RawVa).QuadPart;
+            uint64_t AlignedPa = (RawPa + DISPEXT_DART_PAGE_SIZE - 1u) &
+                                 ~((uint64_t)DISPEXT_DART_PAGE_SIZE - 1u);
+            size_t Offset = (size_t)(AlignedPa - RawPa);
+            uint8_t *AlignedVa = RawVa + Offset;
+
+            RtlZeroMemory(RawVa, AllocSize);
+            DispExtDrainWriteCombine();
+
+            PhysArr = (uint64_t *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, (Pages + 2u) * sizeof(uint64_t), DISPEXT_TAG);
+            if (PhysArr == NULL) {
+                MmFreeContiguousMemorySpecifyCache(RawVa, AllocSize, CacheType);
+                return -1;
+            }
+            for (i = 0; i < Pages; i++) {
+                PhysArr[i] = AlignedPa + (uint64_t)i * DISPEXT_DART_PAGE_SIZE;
+            }
+            PhysArr[Pages] = (uint64_t)(uintptr_t)RawVa;
+            PhysArr[Pages + 1u] = DISPEXT_ALLOC_KIND_CONTIG;
+
+            *OutCpuVa = AlignedVa;
+            *OutPhysPages = PhysArr;
+            *OutPageCount = Pages;
+            *OutRoundedSize = Rounded;
+            return 0;
+        }
     }
-    RtlZeroMemory(RawVa, AllocSize);
 
-    RawPa = (uint64_t)MmGetPhysicalAddress(RawVa).QuadPart;
-    AlignedPa = (RawPa + DISPEXT_DART_PAGE_SIZE - 1u) & ~((uint64_t)DISPEXT_DART_PAGE_SIZE - 1u);
-    Offset = (size_t)(AlignedPa - RawPa);
-    AlignedVa = RawVa + Offset;
+    /* Fragmentation-proof DART-page allocation (used for 36 MiB scanout framebuffers
+     * and any large or fragmented buffer): DART maps independent 16 KiB physical pages,
+     * so we never require a multi-megabyte physically contiguous run.
+     *
+     * Phase 1: Single-call 16 KiB-chunked MDL via MmAllocatePagesForMdlEx. */
+    if (PAGE_SIZE <= DISPEXT_DART_PAGE_SIZE && (DISPEXT_DART_PAGE_SIZE % PAGE_SIZE) == 0u) {
+        const ULONG PagesPerDart = (ULONG)(DISPEXT_DART_PAGE_SIZE / PAGE_SIZE);
+        PHYSICAL_ADDRESS SkipBytes;
+        PMDL Mdl;
 
-    /* Store RawVa at PhysArr[Pages] so Free can recover it if needed */
-    PhysArr = (uint64_t *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, (Pages + 1u) * sizeof(uint64_t), DISPEXT_TAG);
-    if (PhysArr == NULL) {
-        MmFreeContiguousMemory(RawVa);
-        return -1;
+        SkipBytes.QuadPart = (LONGLONG)DISPEXT_DART_PAGE_SIZE;
+        Mdl = MmAllocatePagesForMdlEx(
+            Low, High, SkipBytes, Rounded, CacheType,
+            MM_ALLOCATE_FULLY_REQUIRED | MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS);
+        if (Mdl != NULL) {
+            BOOLEAN Valid = (MmGetMdlByteOffset(Mdl) == 0u &&
+                             MmGetMdlByteCount(Mdl) == (ULONG)Rounded);
+            PPFN_NUMBER Pfns = MmGetMdlPfnArray(Mdl);
+
+            if (Valid) {
+                for (i = 0; i < Pages; i++) {
+                    uint64_t P0 = (uint64_t)Pfns[i * PagesPerDart];
+                    ULONG Sub;
+                    if (P0 == 0u || (P0 & (uint64_t)(PagesPerDart - 1u)) != 0u) {
+                        Valid = FALSE;
+                        break;
+                    }
+                    for (Sub = 1u; Sub < PagesPerDart; Sub++) {
+                        if ((uint64_t)Pfns[i * PagesPerDart + Sub] != P0 + (uint64_t)Sub) {
+                            Valid = FALSE;
+                            break;
+                        }
+                    }
+                    if (!Valid) {
+                        break;
+                    }
+                }
+            }
+
+            if (Valid) {
+                PVOID Mapped = MmMapLockedPagesSpecifyCache(
+                    Mdl, KernelMode, CacheType, NULL, FALSE,
+                    NormalPagePriority | MdlMappingNoExecute);
+                if (Mapped != NULL) {
+                    DISPEXT_ALLOC_BACKING *Backing = (DISPEXT_ALLOC_BACKING *)ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED, sizeof(*Backing), DISPEXT_TAG);
+                    PhysArr = (uint64_t *)ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED, (Pages + 2u) * sizeof(uint64_t), DISPEXT_TAG);
+                    if (Backing != NULL && PhysArr != NULL) {
+                        RtlZeroMemory(Backing, sizeof(*Backing));
+                        Backing->Kind = DISPEXT_ALLOC_KIND_SINGLE_MDL;
+                        Backing->CacheType = CacheType;
+                        Backing->Mdl = Mdl;
+                        Backing->MappedVa = Mapped;
+
+                        for (i = 0; i < Pages; i++) {
+                            PhysArr[i] = ((uint64_t)Pfns[i * PagesPerDart]) << PAGE_SHIFT;
+                        }
+                        PhysArr[Pages] = 0ULL;
+                        PhysArr[Pages + 1u] = (uint64_t)(uintptr_t)Backing;
+                        DispExtDrainWriteCombine();
+
+                        *OutCpuVa = (uint8_t *)Mapped;
+                        *OutPhysPages = PhysArr;
+                        *OutPageCount = Pages;
+                        *OutRoundedSize = Rounded;
+                        return 0;
+                    }
+                    if (Backing != NULL) {
+                        ExFreePoolWithTag(Backing, DISPEXT_TAG);
+                    }
+                    if (PhysArr != NULL) {
+                        ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+                    }
+                    MmUnmapLockedPages(Mapped, Mdl);
+                }
+            }
+
+            MmFreePagesFromMdl(Mdl);
+            ExFreePool(Mdl);
+        }
     }
 
-    for (i = 0; i < Pages; i++) {
-        PhysArr[i] = AlignedPa + (uint64_t)i * DISPEXT_DART_PAGE_SIZE;
-    }
-    PhysArr[Pages] = (uint64_t)(uintptr_t)RawVa;
+    /* Phase 2: Per-16 KiB contiguous chunk fallback stitched into one virtual MDL. */
+    if (PAGE_SIZE <= DISPEXT_DART_PAGE_SIZE && (DISPEXT_DART_PAGE_SIZE % PAGE_SIZE) == 0u) {
+        const ULONG PagesPerDart = (ULONG)(DISPEXT_DART_PAGE_SIZE / PAGE_SIZE);
+        DISPEXT_ALLOC_BACKING *Backing;
+        PPFN_NUMBER Pfns;
+        size_t PfnIdx = 0;
 
-    *OutCpuVa = AlignedVa;
-    *OutPhysPages = PhysArr;
-    *OutPageCount = Pages;
-    *OutRoundedSize = Rounded;
-    return 0;
+        Backing = (DISPEXT_ALLOC_BACKING *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(*Backing), DISPEXT_TAG);
+        PhysArr = (uint64_t *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, (Pages + 2u) * sizeof(uint64_t), DISPEXT_TAG);
+        if (Backing == NULL || PhysArr == NULL) {
+            if (Backing != NULL) ExFreePoolWithTag(Backing, DISPEXT_TAG);
+            if (PhysArr != NULL) ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+            return -1;
+        }
+        RtlZeroMemory(Backing, sizeof(*Backing));
+        Backing->Kind = DISPEXT_ALLOC_KIND_CHUNKED_MDL;
+        Backing->CacheType = CacheType;
+        Backing->Chunks = (PVOID *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, Pages * sizeof(PVOID), DISPEXT_TAG);
+        Backing->ChunkSizes = (SIZE_T *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, Pages * sizeof(SIZE_T), DISPEXT_TAG);
+        if (Backing->Chunks == NULL || Backing->ChunkSizes == NULL) {
+            DispExtFreeBacking(Backing);
+            ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+            return -1;
+        }
+        RtlZeroMemory(Backing->Chunks, Pages * sizeof(PVOID));
+        RtlZeroMemory(Backing->ChunkSizes, Pages * sizeof(SIZE_T));
+
+        Boundary.QuadPart = (LONGLONG)DISPEXT_DART_PAGE_SIZE;
+        for (i = 0; i < Pages; i++) {
+            SIZE_T ChunkSz = DISPEXT_DART_PAGE_SIZE;
+            PVOID Ch = MmAllocateContiguousMemorySpecifyCache(
+                ChunkSz, Low, High, Boundary, CacheType);
+            uint64_t AlignedPa = 0;
+
+            if (Ch != NULL) {
+                uint64_t Pa = (uint64_t)MmGetPhysicalAddress(Ch).QuadPart;
+                if ((Pa & (DISPEXT_DART_PAGE_SIZE - 1u)) == 0u) {
+                    AlignedPa = Pa;
+                } else {
+                    MmFreeContiguousMemorySpecifyCache(Ch, ChunkSz, CacheType);
+                    Ch = NULL;
+                }
+            }
+            if (Ch == NULL) {
+                PHYSICAL_ADDRESS ZeroBoundary = { 0 };
+                ChunkSz = 2u * DISPEXT_DART_PAGE_SIZE;
+                Ch = MmAllocateContiguousMemorySpecifyCache(
+                    ChunkSz, Low, High, ZeroBoundary, CacheType);
+                if (Ch == NULL) {
+                    DispExtFreeBacking(Backing);
+                    ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+                    return -1;
+                }
+                {
+                    uint64_t RawPa = (uint64_t)MmGetPhysicalAddress(Ch).QuadPart;
+                    AlignedPa = (RawPa + DISPEXT_DART_PAGE_SIZE - 1u) &
+                                ~((uint64_t)DISPEXT_DART_PAGE_SIZE - 1u);
+                }
+            }
+            RtlZeroMemory(Ch, ChunkSz);
+            Backing->Chunks[i] = Ch;
+            Backing->ChunkSizes[i] = ChunkSz;
+            Backing->ChunkCount = i + 1u;
+            PhysArr[i] = AlignedPa;
+        }
+
+        Backing->Mdl = IoAllocateMdl(NULL, (ULONG)Rounded, FALSE, FALSE, NULL);
+        if (Backing->Mdl == NULL) {
+            DispExtFreeBacking(Backing);
+            ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+            return -1;
+        }
+        Backing->Mdl->MdlFlags |= MDL_PAGES_LOCKED;
+        Pfns = MmGetMdlPfnArray(Backing->Mdl);
+        for (i = 0; i < Pages; i++) {
+            PFN_NUMBER BasePfn = (PFN_NUMBER)(PhysArr[i] >> PAGE_SHIFT);
+            ULONG Sub;
+            for (Sub = 0; Sub < PagesPerDart; Sub++) {
+                Pfns[PfnIdx++] = BasePfn + Sub;
+            }
+        }
+
+        Backing->MappedVa = MmMapLockedPagesSpecifyCache(
+            Backing->Mdl, KernelMode, CacheType, NULL, FALSE,
+            NormalPagePriority | MdlMappingNoExecute);
+        if (Backing->MappedVa == NULL) {
+            DispExtFreeBacking(Backing);
+            ExFreePoolWithTag(PhysArr, DISPEXT_TAG);
+            return -1;
+        }
+        DispExtDrainWriteCombine();
+
+        PhysArr[Pages] = 0ULL;
+        PhysArr[Pages + 1u] = (uint64_t)(uintptr_t)Backing;
+
+        *OutCpuVa = (uint8_t *)Backing->MappedVa;
+        *OutPhysPages = PhysArr;
+        *OutPageCount = Pages;
+        *OutRoundedSize = Rounded;
+        return 0;
+    }
+
+    return -1;
 }
 
 static VOID DispExtFreeContigPages(
@@ -582,7 +847,15 @@ static VOID DispExtFreeContigPages(
 {
     uint8_t *RawVa = CpuVa;
     if (PhysPages != NULL) {
-        if (PageCount > 0 && PhysPages[PageCount] != 0) {
+        if (PageCount > 0 && PhysPages[PageCount] == 0ULL &&
+            PhysPages[PageCount + 1u] != DISPEXT_ALLOC_KIND_CONTIG) {
+            DISPEXT_ALLOC_BACKING *Backing =
+                (DISPEXT_ALLOC_BACKING *)(uintptr_t)PhysPages[PageCount + 1u];
+            DispExtFreeBacking(Backing);
+            ExFreePoolWithTag(PhysPages, DISPEXT_TAG);
+            return;
+        }
+        if (PageCount > 0 && PhysPages[PageCount] != 0ULL) {
             RawVa = (uint8_t *)(uintptr_t)PhysPages[PageCount];
         }
         ExFreePoolWithTag(PhysPages, DISPEXT_TAG);
@@ -2422,12 +2695,13 @@ static VOID DispExtPublishAvBlob(
 
 static VOID DispExtAvAudioProbeElementsLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
 {
+    static const size_t ProbeSizes[] = {
+        DISPEXT_AV_ELEMENTS_INIT,
+        DISPEXT_AV_ELEMENTS_MED,
+        DISPEXT_AV_ELEMENTS_MAX,
+    };
     uint8_t ReqHdr[ASI_DCP_AV_OSOBJ_HDR_SIZE];
-    uint8_t *ReplyBuf;
-    const size_t MaxOut = DISPEXT_AV_ELEMENTS_MAX;
-    const size_t ReplyCap = ASI_DCP_AV_OSOBJ_HDR_SIZE + MaxOut;
-    size_t GotLen = 0;
-    NTSTATUS St;
+    uint32_t s;
 
     Ctx->AvAudioNeedsProbe = FALSE;
     RtlZeroMemory(&Ctx->AvElements, sizeof(Ctx->AvElements));
@@ -2437,15 +2711,24 @@ static VOID DispExtAvAudioProbeElementsLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
         return;
     }
 
-    ReplyBuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, ReplyCap, DISPEXT_TAG);
-    if (ReplyBuf != NULL) {
+    for (s = 0u; s < ARRAYSIZE(ProbeSizes); s++) {
+        const size_t MaxOut = ProbeSizes[s];
+        const size_t ReplyCap = ASI_DCP_AV_OSOBJ_HDR_SIZE + MaxOut;
+        uint8_t *ReplyBuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, ReplyCap, DISPEXT_TAG);
+        size_t GotLen = 0;
+        int rc = ASI_DCP_AV_ERR_FIRMWARE;
+        NTSTATUS St;
+
+        if (ReplyBuf == NULL) {
+            break;
+        }
         if (asi_dcp_av_pack_osobj_req((uint64_t)MaxOut, ReqHdr) == ASI_DCP_AV_OK) {
             St = DispExtAvAudioSvcCall(Ctx, ASI_DCP_AV_GROUP_INFO, ASI_DCP_AV_V27_CMD_GET_ELEMENTS,
                                        ReqHdr, sizeof(ReqHdr), MaxOut, ReplyBuf, ReplyCap, &GotLen);
             if (NT_SUCCESS(St) && GotLen >= ASI_DCP_AV_OSOBJ_HDR_SIZE) {
                 const uint8_t *Blob = NULL;
                 size_t BlobLen = 0;
-                int rc = asi_dcp_av_parse_osobj_reply(ReplyBuf, GotLen, &Blob, &BlobLen);
+                rc = asi_dcp_av_parse_osobj_reply(ReplyBuf, GotLen, &Blob, &BlobLen);
 
                 if (rc == ASI_DCP_AV_OK) {
                     struct asi_dcp_av_sink_caps ParsedCaps;
@@ -2455,17 +2738,23 @@ static VOID DispExtAvAudioProbeElementsLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
                     if (rc == ASI_DCP_AV_OK) {
                         Ctx->AvCaps = ParsedCaps;
                         KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-                                   "AppleDisplayExt: port %u: %u audio elements (maxCh=%u rates=0x%x bits=0x%x)\n",
-                                   Ctx->PortIndex, Ctx->AvElements.count, Ctx->AvCaps.max_channels,
+                                   "AppleDisplayExt: slot %u port %u: %u audio elements (%u B, maxCh=%u rates=0x%x bits=0x%x)\n",
+                                   Ctx->SlotIndex, Ctx->PortIndex, Ctx->AvElements.count,
+                                   Ctx->AvAudioElementsLen, Ctx->AvCaps.max_channels,
                                    Ctx->AvCaps.rate_mask, Ctx->AvCaps.bitdepth_mask));
                     } else {
-                        DispExtPublishAvBlob(Ctx, Blob, BlobLen);
+                        DispExtPublishAvBlob(Ctx, Blob, (BlobLen > 4096u) ? 4096u : BlobLen);
                     }
                 }
                 Ctx->AvAudioElementsResult = (uint32_t)rc;
             }
         }
         ExFreePoolWithTag(ReplyBuf, DISPEXT_TAG);
+
+        /* Step up the GET_ELEMENTS reply buffer only when firmware reports kIOReturnNoSpace. */
+        if (rc != ASI_DCP_AV_ERR_NOSPACE) {
+            break;
+        }
     }
 
     if (Ctx->AvElements.count != 0u) {
@@ -3357,6 +3646,63 @@ static NTSTATUS DispExtResolveHardware(_Inout_ PDISPEXT_CONTEXT Ctx)
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN DispExtIsPortSinkConnected(
+    _In_ uint32_t PortIndex,
+    _Out_opt_ BOOLEAN *OutQueryOk)
+{
+    APPLE_TYPEC_STATUS_RESPONSE TcSt;
+
+    if (OutQueryOk != NULL) {
+        *OutQueryOk = FALSE;
+    }
+    if (PortIndex >= APPLE_TYPEC_MAX_PORTS) {
+        return FALSE;
+    }
+    RtlZeroMemory(&TcSt, sizeof(TcSt));
+    if (!NT_SUCCESS(DispExtCallTypeCIoctl(
+            IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
+        return FALSE;
+    }
+    if (OutQueryOk != NULL) {
+        *OutQueryOk = TRUE;
+    }
+    return ntasi_dext_port_has_dp_sink(
+        TcSt.Ports[PortIndex].Present,
+        TcSt.Ports[PortIndex].DpConn,
+        TcSt.Ports[PortIndex].ModeFourCc,
+        TcSt.Ports[PortIndex].AceDataStatus) ? TRUE : FALSE;
+}
+
+static VOID DispExtQueryEngineSink(
+    _In_ const DISPEXT_CONTEXT *Ctx,
+    _Out_ BOOLEAN *OutSinkKnown,
+    _Out_ BOOLEAN *OutSinkPresent)
+{
+    APPLE_TYPEC_STATUS_RESPONSE TcSt;
+    uint32_t i;
+
+    *OutSinkKnown = FALSE;
+    *OutSinkPresent = FALSE;
+    RtlZeroMemory(&TcSt, sizeof(TcSt));
+    if (!NT_SUCCESS(DispExtCallTypeCIoctl(
+            IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
+        return;
+    }
+    *OutSinkKnown = TRUE;
+    for (i = 0u; i < APPLE_TYPEC_MAX_PORTS && i < DISPEXT_PORT_COUNT; i++) {
+        if ((Ctx->PortMask & (1u << i)) == 0u) {
+            continue;
+        }
+        if (ntasi_dext_port_has_dp_sink(
+                TcSt.Ports[i].Present,
+                TcSt.Ports[i].DpConn,
+                TcSt.Ports[i].ModeFourCc,
+                TcSt.Ports[i].AceDataStatus)) {
+            *OutSinkPresent = TRUE;
+            return;
+        }
+    }
+}
 /* -------------------------------------------------------------------------
  * Bring-up diagnostics (read-only)
  * ------------------------------------------------------------------------- */
@@ -3587,6 +3933,9 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
     NTSTATUS Status;
     int rc;
     ULONG Polls;
+
+    /* From here on the firmware may run: no vote for a SoC sleep (DispExtSleepHoldLocked). */
+    Ctx->HardwareUsed = TRUE;
 
     /* Step 1: Resolve MMIO via PnP/ADT and map registers */
     if (Ctx->CoprocBase == NULL) {
@@ -4072,7 +4421,13 @@ static NTSTATUS DispExtConnectSink(
 
     /* Step 6: ATCPHY AUX + DPXBAR must be active before HPD is asserted to the firmware */
     {
+        BOOLEAN StatusOk = FALSE;
+        BOOLEAN SinkConnected = DispExtIsPortSinkConnected(Ctx->PortIndex, &StatusOk);
         APPLE_TYPEC_DP_RATE_REQUEST RReq;
+        if (StatusOk && !SinkConnected) {
+            Ctx->Status.DpConnected = 0u;
+            return STATUS_DEVICE_NOT_CONNECTED;
+        }
         RtlZeroMemory(&RReq, sizeof(RReq));
         RReq.PortIndex = Ctx->PortIndex;
         RReq.LinkRateMbps = (Sink->LinkRateMbps != 0u) ? Sink->LinkRateMbps : 5400u;
@@ -4624,6 +4979,204 @@ static NTSTATUS DispExtDisplayStateCallback(
     return STATUS_SUCCESS;
 }
 
+/* -------------------------------------------------------------------------
+ * SoC sleep: the dcpext0/1 roles (AppleDisplayExtSleepCore.h D1-D12)
+ *
+ * Each engine worker owns its own dcpext slot role (0 or 1). It holds right before the wait
+ * that has no timeout (console display off and no active AV audio link) and leaves the hold
+ * right after it, whatever ended the wait: nothing else runs in between, and a stopped worker
+ * is never held (D9).
+ *
+ * A dcpext whose hardware was used since its last power loss does not vote. Its firmware keeps
+ * running when the link is down, with its own power domains on, and a SoC sleep under a running
+ * dcpext firmware hangs the Mac. Such an engine counts as busy (D3) until the firmware can be
+ * powered down here; one that no display was ever connected to has never been started (D7).
+ * ------------------------------------------------------------------------- */
+
+/* The PEP's ANNOUNCE (gate ready) and QUERY (an epoch starts): bind, and say again what each
+ * member's State says. Never a stop or a start here (each engine worker owns its slot). */
+static VOID DispExtSleepGateCallback(
+    _In_opt_ PVOID Context,
+    _In_opt_ PVOID Argument1,
+    _In_opt_ PVOID Argument2)
+{
+    PDISPEXT_DEVICE Dev = (PDISPEXT_DEVICE)Context;
+    uint32_t s;
+
+    if (Dev == NULL ||
+        (Argument1 != APPLE_SOC_SLEEP_GATE_ANNOUNCE && Argument1 != APPLE_SOC_SLEEP_GATE_QUERY)) {
+        return;
+    }
+    for (s = 0u; s < DISPEXT_SLEEP_SLOTS; s++) {
+        AppleSocSleepMemberQuery(&Dev->Engine[s].SleepMember, (APPLE_SOC_SLEEP_GATE *)Argument2);
+    }
+}
+
+/* D11: Services\AppleDisplayExt\Parameters DcpExtSocSleep (DWORD, absent = 0 = off). */
+static BOOLEAN DispExtSleepKnob(VOID)
+{
+    DECLARE_CONST_UNICODE_STRING(Name, L"DcpExtSocSleep");
+    WDFKEY Key = NULL;
+    ULONG Value = 0u;
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
+        return FALSE;
+    }
+    if (!NT_SUCCESS(WdfRegistryQueryULong(Key, &Name, &Value))) {
+        Value = 0u;
+    }
+    WdfRegistryClose(Key);
+    return Value != 0u;
+}
+
+/* D11: with the knob on, join the gate. Whatever fails leaves the roles without a vote and the
+ * ports as before. PASSIVE_LEVEL, before the workers start. */
+static VOID DispExtSleepOpen(_Inout_ PDISPEXT_DEVICE Dev)
+{
+    APPLE_SOC_SLEEP_GATE *Gate = NULL;
+    OBJECT_ATTRIBUTES Attr;
+    UNICODE_STRING Name;
+
+    if (Dev->SleepEnabled || !DispExtSleepKnob()) {
+        return;
+    }
+    RtlInitUnicodeString(&Name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+    InitializeObjectAttributes(
+        &Attr, &Name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&Dev->SleepGateObject, &Attr, TRUE, TRUE))) {
+        Dev->SleepGateObject = NULL;
+        return;
+    }
+    Dev->SleepGateRegistration = ExRegisterCallback(Dev->SleepGateObject, DispExtSleepGateCallback, Dev);
+    if (Dev->SleepGateRegistration == NULL) {
+        ObDereferenceObject(Dev->SleepGateObject);
+        Dev->SleepGateObject = NULL;
+        return;
+    }
+    Dev->SleepEnabled = TRUE;
+    ExNotifyCallback(Dev->SleepGateObject, APPLE_SOC_SLEEP_GATE_HELLO, &Gate);
+    if (Gate != NULL) {
+        DispExtSleepGateCallback(Dev, APPLE_SOC_SLEEP_GATE_ANNOUNCE, Gate);
+    }
+}
+
+/* After every worker stopped (they left their holds): no more callbacks. */
+static VOID DispExtSleepClose(_Inout_ PDISPEXT_DEVICE Dev)
+{
+    if (!Dev->SleepEnabled) {
+        return;
+    }
+    Dev->SleepEnabled = FALSE;
+    ExUnregisterCallback(Dev->SleepGateRegistration);
+    Dev->SleepGateRegistration = NULL;
+    ObDereferenceObject(Dev->SleepGateObject);
+    Dev->SleepGateObject = NULL;
+}
+
+/* D8: the role once the ADT showed the slot. It only goes from none to one value, while the slot
+ * is not held, so the gate's callback may read it at any time. Caller holds Ctx->Lock. */
+static VOID DispExtSleepSetRoleLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    uint32_t Slot = Ctx->SlotIndex;
+    APPLE_SOC_SLEEP_MEMBER *Member = &Ctx->SleepMember;
+    int Role;
+
+    if (Slot >= DISPEXT_SLEEP_SLOTS) {
+        return;
+    }
+    Role = ntasi_dext_sleep_role(Slot, Ctx->Parent->AdtSlots[Slot].Valid != FALSE, Slot);
+    if (Role >= 0 && Member->Role >= APPLE_SOC_ROLE_COUNT) {
+        WriteULongRelease((volatile ULONG *)&Member->Role,
+                          (ULONG)APPLE_SOC_ROLE_DCPEXT0 + (ULONG)Role);
+    }
+}
+
+/*
+ * The console display is off and this engine's worker is about to wait for an event: hold and
+ * vote if this slot has no reason against it. AppleTypeC is asked once (D2): a slot that cannot
+ * vote now stays up until the next event, because a retry timer would itself keep the SoC awake.
+ * Caller is the worker and holds Ctx->Lock.
+ */
+static VOID DispExtSleepHoldLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    struct ntasi_dext_sleep_inputs In;
+    BOOLEAN SinkKnown = FALSE;
+    BOOLEAN SinkPresent = FALSE;
+
+    if (!Ctx->Parent->SleepEnabled || Ctx->SlotIndex >= DISPEXT_SLEEP_SLOTS) {
+        return;   /* D11, D8 */
+    }
+    DispExtEnsureAdtScanned(Ctx->Parent);
+    DispExtSleepSetRoleLocked(Ctx);
+    DispExtQueryEngineSink(Ctx, &SinkKnown, &SinkPresent);
+
+    RtlZeroMemory(&In, sizeof(In));
+    In.enabled = Ctx->SleepMember.Role < APPLE_SOC_ROLE_COUNT;
+    In.console_off = InterlockedCompareExchange(&Ctx->Parent->DisplayOff, 0, 0) != 0;
+    In.wake_asked = InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0;
+    In.sink_known = SinkKnown;
+    In.sink_present = SinkPresent;
+    In.link_asserted = Ctx->LinkAsserted || Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING;
+    In.audio_busy = Ctx->AvAudioLinkRunning;
+    In.fw = ntasi_dext_sleep_fw_class(false, Ctx->HardwareUsed, false, false);
+    if (ntasi_dext_sleep_veto(&Ctx->SleepCore, &In) != NTASI_DEXT_VETO_NONE) {
+        return;
+    }
+    (VOID)ntasi_dext_sleep_hold(&Ctx->SleepCore, In.fw);
+    AppleSocSleepMemberStopped(&Ctx->SleepMember);
+    if (APPLE_SOC_GATE_LOAD64(&Ctx->SleepMember.Gen) != 0u) {
+        Ctx->SleepVotes++;
+    }
+}
+
+/* D5, D6: the wait ended. Leave the hold before anything else; only a dcpext that never ran was
+ * held (D7), so there is no firmware to look at. Caller is the worker. */
+static VOID DispExtSleepRelease(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    if (Ctx->SlotIndex < DISPEXT_SLEEP_SLOTS && Ctx->SleepCore.held) {
+        bool Cold = AppleSocSleepMemberStarting(&Ctx->SleepMember) != 0;
+        (VOID)ntasi_dext_sleep_release(&Ctx->SleepCore, Cold, false);
+    }
+}
+
+/* What the sleep side did for this slot, in the device's registry key. Written when the console
+ * display comes back on, never while it is off (a registry write wakes the disk). */
+static VOID DispExtSleepPublishSlot(_In_ const DISPEXT_CONTEXT *Ctx)
+{
+    static const PCWSTR Names[DISPEXT_SLEEP_SLOTS][6] = {
+        { L"SocSleep0Role", L"SocSleep0Bound", L"SocSleep0Holds",
+          L"SocSleep0Votes", L"SocSleep0Cold", L"SocSleep0Veto" },
+        { L"SocSleep1Role", L"SocSleep1Bound", L"SocSleep1Holds",
+          L"SocSleep1Votes", L"SocSleep1Cold", L"SocSleep1Veto" },
+    };
+    WDFKEY Key = NULL;
+    uint32_t s = Ctx->SlotIndex;
+    uint32_t v;
+
+    if (!Ctx->Parent->SleepEnabled || s >= DISPEXT_SLEEP_SLOTS) {
+        return;
+    }
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
+        return;
+    }
+    {
+        const ULONG Values[6] = {
+            Ctx->SleepMember.Role, Ctx->SleepMember.Gate != NULL ? 1u : 0u, Ctx->SleepCore.holds,
+            Ctx->SleepVotes, Ctx->SleepCore.cold, Ctx->SleepCore.last_veto,
+        };
+
+        for (v = 0u; v < ARRAYSIZE(Values); v++) {
+            UNICODE_STRING Name;
+
+            RtlInitUnicodeString(&Name, Names[s][v]);
+            (VOID)WdfRegistryAssignULong(Key, &Name, Values[v]);
+        }
+    }
+    WdfRegistryClose(Key);
+}
+
 static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
 {
     PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)StartContext;
@@ -4642,17 +5195,27 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         BOOLEAN BootNow = FALSE;
         struct asi_dcp_av_sink_caps NotifyCaps;
         LARGE_INTEGER Timeout;
+        PLARGE_INTEGER TimeoutPtr;
         NTSTATUS WaitSt;
 
-        Timeout.QuadPart = -(10LL * 10000LL); /* 10 ms poll */
-        /* No timer wakeups in Modern Standby: with the display off only events count. */
-        WaitSt = KeWaitForMultipleObjects(3, Events, WaitAny, Executive, KernelMode, FALSE,
-                                          Idle ? NULL : &Timeout, NULL);
+        if (Idle) {
+            /* Zero timer wakeups during Modern Standby; wake on DisplayOn, Reconnect, or Stop. */
+            TimeoutPtr = NULL;
+            KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+            DispExtSleepHoldLocked(Ctx);
+            KeReleaseMutex(&Ctx->Lock, FALSE);
+        } else {
+            Timeout.QuadPart = -(10LL * 10000LL); /* 10 ms poll */
+            TimeoutPtr = &Timeout;
+        }
+        WaitSt = KeWaitForMultipleObjects(3, Events, WaitAny, Executive, KernelMode, FALSE, TimeoutPtr, NULL);
+        DispExtSleepRelease(Ctx);
         if (WaitSt == STATUS_WAIT_0) {
             break;
         }
         if (WaitSt == STATUS_WAIT_2) {
             HotplugTick = 5u;   /* look at the port at once */
+            DispExtSleepPublishSlot(Ctx);
         }
 
         KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
@@ -4671,10 +5234,12 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         } else if (Ctx->Status.State < APPLE_DISPEXT_STATE_DPTX_READY) {
             APPLE_TYPEC_DP_STATE_RESPONSE Sink;
 
-            /* Without a display the dcpext stays unmapped, as firmware left it. */
+            /* Without a display (or with an empty USB-C hub whose HPD is low) the dcpext
+             * stays unmapped, as firmware left it, so it does not block SoC sleep. */
             if (++HotplugTick >= 5u) {
                 HotplugTick = 0;
                 if (DispExtFollowPortLocked(Ctx, &Sink) && Sink.DpConn != 0u &&
+                    (Sink.IsDp2Hdmi != 0u || Sink.HpdValid == 0u || Sink.HpdLevel != 0u) &&
                     DispExtNowMs() >= Ctx->NextConnectMs) {
                     BootNow = TRUE;
                 }
@@ -5092,15 +5657,20 @@ static VOID DispExtEvtIoDeviceControl(
                     RtlZeroMemory(&SReq, sizeof(SReq));
                     RtlZeroMemory(&SResp, sizeof(SResp));
                     SReq.PortIndex = Ctx->PortIndex;
-                    if (NT_SUCCESS(DispExtCallTypeCIoctl(
-                            IOCTL_APPLE_TYPEC_DP_GET_STATE, &SReq, sizeof(SReq), &SResp, sizeof(SResp))) &&
-                        SResp.DpConn != 0u && (SResp.LinkRateMbps == 0u || SResp.XbarLinkUp == 0u)) {
-                        APPLE_TYPEC_DP_RATE_REQUEST RReq;
-                        RtlZeroMemory(&RReq, sizeof(RReq));
-                        RReq.PortIndex = Ctx->PortIndex;
-                        RReq.LinkRateMbps = Ctx->LinkRateMbps ? Ctx->LinkRateMbps : 5400u;
-                        RReq.BringXbarUp = 1u;
-                        (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
+                    {
+                        BOOLEAN StatusOk = FALSE;
+                        BOOLEAN SinkConnected = DispExtIsPortSinkConnected(Ctx->PortIndex, &StatusOk);
+                        if ((!StatusOk || SinkConnected) &&
+                            NT_SUCCESS(DispExtCallTypeCIoctl(
+                                IOCTL_APPLE_TYPEC_DP_GET_STATE, &SReq, sizeof(SReq), &SResp, sizeof(SResp))) &&
+                            SResp.DpConn != 0u && (SResp.LinkRateMbps == 0u || SResp.XbarLinkUp == 0u)) {
+                            APPLE_TYPEC_DP_RATE_REQUEST RReq;
+                            RtlZeroMemory(&RReq, sizeof(RReq));
+                            RReq.PortIndex = Ctx->PortIndex;
+                            RReq.LinkRateMbps = Ctx->LinkRateMbps ? Ctx->LinkRateMbps : 5400u;
+                            RReq.BringXbarUp = 1u;
+                            (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
+                        }
                     }
                     /* The old frame has the old stride: show black until the next one. */
                     if (Ctx->Fb[Back].CpuVa != NULL &&
@@ -5114,6 +5684,11 @@ static VOID DispExtEvtIoDeviceControl(
                         Status = DispExtSwapBuffer(Ctx, Back);
                     } else {
                         Status = DispExtSwapBuffer(Ctx, Ctx->FrontFb);
+                    }
+                    if (Ctx->AvAudioAnnounced && Ctx->AvElements.count == 0u) {
+                        Ctx->AvAudioNeedsProbe = TRUE;
+                        Ctx->AvAudioProbeTries = 0u;
+                        Ctx->AvAudioNextProbeMs = DispExtNowMs() + 500ULL;
                     }
                 }
             }
@@ -5446,6 +6021,7 @@ static VOID DispExtResetColdLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->FbSupersededUs[i] = 0ULL;
     }
     Ctx->FrontFb = 0u;
+    Ctx->HardwareUsed = FALSE;
 
     /* DisplayPort audio: the worker tells AppleDpAudio that the sink is gone. */
     {
@@ -5539,6 +6115,7 @@ static VOID DispExtInitEngine(_In_ PDISPEXT_DEVICE Dev, _In_ uint32_t Slot)
     Ctx->ActiveLanes = 2u;
     Ctx->Status.Version = 1u;
     Ctx->Status.PortIndex = Slot;
+    AppleSocSleepMemberInit(&Ctx->SleepMember, APPLE_SOC_ROLE_COUNT);   /* D8: no role yet */
 }
 
 /* Give every USB-C port to the engine of its dcpext slot. */
@@ -5592,6 +6169,8 @@ static NTSTATUS DispExtEvtDevicePrepareHardware(
         Dev->DisplayStateHandle = NULL;
     }
 
+    DispExtSleepOpen(Dev);
+
     for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
         NTSTATUS Status;
 
@@ -5626,6 +6205,7 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
     for (i = 0; i < DISPEXT_ENGINE_COUNT; i++) {
         DispExtStopEngine(&Dev->Engine[i]);
     }
+    DispExtSleepClose(Dev);
     Dev->ParkedForSleep = FALSE;
     if (Dev->AvCallbackObj != NULL) {
         ObDereferenceObject(Dev->AvCallbackObj);

@@ -212,6 +212,7 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     APPLE_BCM_BT_MANIFEST Manifest;
     BOOLEAN ManifestResolved;
     BOOLEAN FirmwareVerified;
+    CHAR BoardType[APPLE_BCM_BT_MANIFEST_BOARD_MAX];
     UCHAR BdAddr[6];
     BOOLEAN BdAddrIsPlaceholder;
 
@@ -643,6 +644,7 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     ULONG PollIntervalMs;             /* fallback rate; 0 = disabled */
     ULONG PollIdleIntervalMs;         /* rate after MSI proves itself */
     BOOLEAN PollTimerBackedOff;       /* the demotion has happened */
+    volatile LONG64 LastAclInTime;    /* interrupt time of the last ACL frame */
     volatile LONG PollStopping;
     volatile LONG DisplayOff;
     PVOID DisplayStateHandle;

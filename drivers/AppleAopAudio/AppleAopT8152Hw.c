@@ -554,6 +554,25 @@ static VOID T8152I2cClear(PVOID Base)
     T8152Write32(Base, NTASI_I2C_REG_SMSTA, NTASI_I2C_SMSTA_CLEAR_ALL);
 }
 
+/*
+ * S18: right after an I2C block's power domain came up, before its first transfer. @Which is 0 for
+ * the jack codec's bus and 1 for the amplifiers'. AppleI2cCore.h K1-K6.
+ */
+static VOID T8152I2cAfterPower(PNTASI_AOP_T8152_STATE State, ULONG Which)
+{
+    PVOID base = State->Mapped[Which == 0u ? NTASI_T8152_RES_I2C1 : NTASI_T8152_RES_I2C3];
+    uint32_t word = 0u;
+
+    if (base == NULL)
+        return;
+    State->I2cCtlFound[Which] = T8152Read32(base, NTASI_I2C_REG_CTL);
+    if (!ntasi_i2c_ctl_after_power(&State->I2cCtlKept[Which], State->I2cCtlFound[Which], &word))
+        return;
+    T8152Write32(base, NTASI_I2C_REG_CTL, word);
+    (VOID)T8152Read32(base, NTASI_I2C_REG_CTL);
+    State->I2cCtlRestores++;
+}
+
 static NTSTATUS T8152I2cWaitIdle(PVOID Base)
 {
     ULONG i;
@@ -1015,6 +1034,9 @@ static VOID T8152HandleAfkDoorbell(PNTASI_AOP_T8152_STATE State, UCHAR Ep, ULONG
     if (Ep < 0x20u || (ULONG)(Ep - 0x20u) >= NTASI_T8152_AFK_SLOT_COUNT)
         return;
     slot = &State->AfkSlots[Ep - 0x20u];
+    /* S13: a SLEEP or START answer counts in any state, before the handshake sees it. */
+    if (ntasi_aop_afk_is_sleep_answer(Msg0))
+        State->SleepAnswers |= 1u << (Ep - 0x20u);
     if (!slot->Started)
         return;
 
@@ -1106,8 +1128,13 @@ static BOOLEAN T8152PumpMailboxesOnce(PNTASI_AOP_T8152_STATE State)
         any = TRUE;
         if (ep == 0u) {
             ULONG type = (ULONG)((m0 >> 52) & 0xFFu);
+            uint32_t apState = 0u;
             if (type == 3u)
                 (VOID)T8152MboxSend(&State->Mbox, 0u, (4ULL << 52));
+            else if (ntasi_aop_mgmt_ap_power_answer(m0, &apState)) {
+                State->ApPwrState = apState;
+                State->SleepAnswers |= NTASI_T8152_SLEEP_ANSWER_AP;
+            }
         } else if (ep < 0x20u) {
             T8152ServiceSysEpMsg(State, ep, m0);
         } else if ((ULONG)(ep - 0x20u) < NTASI_T8152_AFK_SLOT_COUNT) {
@@ -1597,6 +1624,9 @@ static NTSTATUS T8152EpicWrappedCall(PNTASI_AOP_T8152_STATE State,
 
     if (!State->AudioServiceFound || State->AfkSharedVa == NULL || !State->AfkEp.have_tx)
         return STATUS_DEVICE_NOT_READY;
+    /* S9, S10: nothing is written to a stopped or lost AOP. */
+    if (State->Sleep.asleep || State->Sleep.lost)
+        return STATUS_DEVICE_NOT_READY;
 
     (VOID)T8152PumpMailboxesOnce(State);
 
@@ -1942,6 +1972,8 @@ static NTSTATUS T8142AdmacStartChannel(PNTASI_AOP_T8152_STATE State,
     ULONG sram;
     ULONG bw;
     ULONG started;
+    ULONG prime = (Ch->InFlight > 0u && Ch->InFlight <= Ch->Periods)
+                      ? Ch->InFlight : Ch->Periods;
     ULONG i;
 
     if (!T8152ChanReachable(State, Ch, TRUE)) {
@@ -1988,10 +2020,10 @@ static NTSTATUS T8142AdmacStartChannel(PNTASI_AOP_T8152_STATE State,
                   Ch->Channel, started);
         return STATUS_IO_DEVICE_ERROR;
     }
-    for (i = 1u; i < Ch->Periods; i++)
+    for (i = 1u; i < prime; i++)
         T8152AdmacSubmitDesc(Ch, i);
 
-    Ch->NextSubmitIdx = 0u;
+    Ch->NextSubmitIdx = prime % Ch->Periods;
     Ch->NextCompleteIdx = 0u;
     Ch->Active = TRUE;
     return STATUS_SUCCESS;
@@ -2023,6 +2055,8 @@ static NTSTATUS T8152AdmacStartChannel(PNTASI_AOP_T8152_STATE State,
     PVOID base = Ch->AdmacBase;
     ULONG chBase = ntasi_t8152_admac_chan_base(Ch->Channel);
     ULONG n = Ch->Channel / 2u;
+    ULONG prime = (Ch->InFlight > 0u && Ch->InFlight <= Ch->Periods)
+                      ? Ch->InFlight : Ch->Periods;
     ULONG i;
 
     if (State->Prof.EvolvedAdmac)
@@ -2089,8 +2123,8 @@ static NTSTATUS T8152AdmacStartChannel(PNTASI_AOP_T8152_STATE State,
             return STATUS_IO_DEVICE_ERROR;
         }
 
-        /* Queue remaining descriptors. */
-        for (i = 1u; i < Ch->Periods; i++)
+        /* Queue remaining in-flight descriptors (<= Periods). */
+        for (i = 1u; i < prime; i++)
             T8152AdmacSubmitDesc(Ch, i);
     } else {
         /* admac_leap_s RX2 (hpai): NEVER touch global CTL; use CARVEOUT_KEEP. */
@@ -2121,12 +2155,12 @@ static NTSTATUS T8152AdmacStartChannel(PNTASI_AOP_T8152_STATE State,
         T8152Write32(base, chBase + NTASI_T8152_ADMAC_CH_FIFOCTL, NTASI_T8152_LEAP_FIFOCTL);
 
         KeMemoryBarrier();
-        for (i = 0u; i < Ch->Periods; i++)
+        for (i = 0u; i < prime; i++)
             T8152AdmacSubmitDesc(Ch, i);
         T8152Write32(base, NTASI_T8152_ADMAC_RX_START, 1u << n);
     }
 
-    Ch->NextSubmitIdx = 0u;
+    Ch->NextSubmitIdx = prime % Ch->Periods;
     Ch->NextCompleteIdx = 0u;
     Ch->Active = TRUE;
     return STATUS_SUCCESS;
@@ -2287,6 +2321,7 @@ static NTSTATUS T8152JackInit(PNTASI_AOP_T8152_STATE State)
         T8152_LOG(DPFLTR_ERROR_LEVEL, "PMGR ps_i2c1 failed to power up");
         return STATUS_DEVICE_NOT_READY;
     }
+    T8152I2cAfterPower(State, 0u);
 
     /* Pulse CS42L84 reset (J804 AP GPIO 204, J813 NUB GPIO 18) LOW 1 ms -> HIGH,
      * wait 3 ms boot time. */
@@ -2536,17 +2571,14 @@ static VOID T8152ReadAdtIdentity(PNTASI_AOP_T8152_STATE State)
         }
     }
 
-    if (!State->AdtBoardValid) {
-        if (State->Prof.Board == NtasiAopBoardJ813) {
-            if (State->HandoffValid && State->Handoff.ext_board_id == J815_AUDIO_BOARD_ID)
-                RtlCopyMemory(State->AdtBoard, "j815\0\0\0\0", NTASI_SGV2_BOARD_MAX);
-            else
-                RtlCopyMemory(State->AdtBoard, "j813\0\0\0\0", NTASI_SGV2_BOARD_MAX);
-            State->AdtBoardValid = TRUE;
-        } else {
-            RtlCopyMemory(State->AdtBoard, "j804\0\0\0\0", NTASI_SGV2_BOARD_MAX);
-            State->AdtBoardValid = TRUE;
-        }
+    if (!State->AdtBoardValid && State->Prof.Board == NtasiAopBoardJ813) {
+        if (State->HandoffValid && State->Handoff.ext_board_id == J815_AUDIO_BOARD_ID)
+            RtlCopyMemory(State->AdtBoard, "j815\0\0\0\0", NTASI_SGV2_BOARD_MAX);
+        else if (State->HandoffValid && State->Handoff.ext_board_id == J704_AUDIO_BOARD_ID)
+            RtlCopyMemory(State->AdtBoard, "j704\0\0\0\0", NTASI_SGV2_BOARD_MAX);
+        else
+            RtlCopyMemory(State->AdtBoard, "j813\0\0\0\0", NTASI_SGV2_BOARD_MAX);
+        State->AdtBoardValid = TRUE;
     }
 }
 
@@ -2572,7 +2604,7 @@ static NTSTATUS T8152AmpRunScript(PNTASI_AOP_T8152_STATE State, ULONG AmpIdx,
     addr = State->Prof.Amps[AmpIdx].i2c_addr;
     {
         unsigned int auditFloor =
-            (State->Prof.Board == NtasiAopBoardJ813 && State->SpeakerguardRequiredReg != 0u)
+            (State->SpeakerguardRequiredReg != 0u)
                 ? (unsigned int)State->EffectiveDvcFloor
                 : NTASI_TAS2764_DVC_FLOOR;
         if (ntasi_tas2764_audit_script_floor(Writes, Count, auditFloor) != NTASI_TAS2764_OK) {
@@ -2604,17 +2636,16 @@ static NTSTATUS T8152AmpRunScript(PNTASI_AOP_T8152_STATE State, ULONG AmpIdx,
 }
 
 /*
- * May the amps leave MUTE? J804: SpeakerAudible and a valid bop-config, then
- * AppleSpeakerSafetyCore decides. J813: never (AppleAopT8142Core.h).
+ * May the amps leave MUTE? Unified across T8142 and T8152: requires explicit
+ * SpeakerAudible == 1 AND valid BOP config, plus an active speakerguardd v2
+ * lease enforced by T8152AmpsEnterActive / T8152Sgv2SyncHardwareLocked.
  */
 static BOOLEAN T8152SpeakerOutputPermitted(PNTASI_AOP_T8152_STATE State)
 {
     BOOLEAN bopValid = ((State->Handoff.flags & J804_AUDIO_FLAG_BOP_VALID) != 0u);
 
-    if (State->Prof.Board == NtasiAopBoardJ813)
-        return ntasi_t8142_speaker_output_permitted(State->SpeakerAudibleReg, bopValid != FALSE)
-                   ? TRUE : FALSE;
-    return (State->SpeakerAudibleReg != 0u && bopValid) ? TRUE : FALSE;
+    return ntasi_t8142_speaker_output_permitted(State->SpeakerAudibleReg, bopValid != FALSE)
+               ? TRUE : FALSE;
 }
 
 static ULONG T8152ReadSpeakerDvcFloorRegistry(WDFDEVICE Device)
@@ -2650,8 +2681,7 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
 
     State->SpeakerAudibleReg = T8152ReadSpeakerAudibleRegistry(State->Device);
     State->SpeakerguardRequiredReg = T8152ReadSpeakerguardRequiredRegistry(State->Device);
-    if (State->Prof.Board == NtasiAopBoardJ813 &&
-        State->SpeakerguardRequiredReg != 0u &&
+    if (State->SpeakerguardRequiredReg != 0u &&
         State->SpeakerAudibleReg == 1u) {
         State->EffectiveDvcFloor = T8152ReadSpeakerDvcFloorRegistry(State->Device);
     } else {
@@ -2671,6 +2701,7 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
         T8152_LOG(DPFLTR_ERROR_LEVEL, "PMGR ps_i2c3 failed to power up");
         return STATUS_DEVICE_NOT_READY;
     }
+    T8152I2cAfterPower(State, 1u);
 
     /* Bring the shared SDZ GPIO (J804 202, J813 151) HIGH, wait 3 ms for I2C. */
     if (!T8152GpioSetOutput(State, State->Prof.GpioAmpSdz, TRUE))
@@ -2714,6 +2745,7 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
             q.dc_blk_valid = ((State->Handoff.flags & J813_AUDIO_FLAG_DCBLK_VALID) != 0u);
             q.dc_blk[0] = State->Handoff.ext_amp_dcblk[0];
             q.dc_blk[1] = State->Handoff.ext_amp_dcblk[1];
+            q.board_id = State->Handoff.ext_board_id;
             rc = ntasi_t8142_build_amp_init_script(&q, script, RTL_NUMBER_OF(script), &count);
             if (rc != NTASI_TAS2764_OK) {
                 T8152EmergencyDropSdz(State, "amp init script build failed");
@@ -2759,10 +2791,9 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
     }
 
     /* Initialize in-kernel AppleSpeakerSafetyCore (assume_hot = TRUE).
-     * When SpeakerAudible == 0 or BOP_VALID == 0, base_dvc stays 0xC8! */
-    baseDvc = (State->Prof.Board == NtasiAopBoardJ804 && T8152SpeakerOutputPermitted(State))
-                  ? (UCHAR)State->EffectiveDvcFloor
-                  : (UCHAR)NTASI_TAS2764_DVC_LOCKED;
+     * Speakers always initialize muted (0xC8) until an active speakerguardd v2
+     * lease grants audible output. */
+    baseDvc = (UCHAR)NTASI_TAS2764_DVC_LOCKED;
 
     ntasi_spksafe_supervisor_init(&State->Supervisor,
                                   &ntasi_spksafe_j414s_globals,
@@ -2843,7 +2874,7 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
     if (!T8152SpeakerOutputPermitted(State))
         return STATUS_ACCESS_DENIED;
 
-    if (State->Prof.Board == NtasiAopBoardJ813) {
+    {
         BOOLEAN leaseOk;
 
         WdfSpinLockAcquire(State->DmaLock);
@@ -2859,18 +2890,11 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
         UCHAR wantDvc;
 
         WdfSpinLockAcquire(State->DmaLock);
-        if (State->Prof.Board == NtasiAopBoardJ813) {
-            wantDvc = ntasi_t8142_dvc_for_ceiling(State->Sgv2.granted_ceiling_cdb,
-                                                  State->EffectiveDvcFloor);
-        } else {
-            wantDvc = ntasi_spksafe_supervisor_dvc(&State->Supervisor, i);
-        }
+        wantDvc = ntasi_t8142_dvc_for_ceiling(State->Sgv2.granted_ceiling_cdb,
+                                              State->EffectiveDvcFloor);
         WdfSpinLockRelease(State->DmaLock);
-        if (State->Prof.Board != NtasiAopBoardJ813) {
-            wantDvc = ntasi_t8152_clamp_dvc(wantDvc, State->Handoff.dvc_floor);
-        }
 
-        if (((State->Prof.Board == NtasiAopBoardJ813 && State->SpeakerguardRequiredReg != 0u)
+        if (((State->SpeakerguardRequiredReg != 0u)
                  ? ntasi_tas2764_build_output_enable_script_floor(
                        wantDvc, State->EffectiveDvcFloor, script,
                        RTL_NUMBER_OF(script), &count)
@@ -2891,11 +2915,9 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
             T8152EmergencyDropSdz(State, "amp output-enable I2C write failed");
             return status;
         }
-        if (State->Prof.Board == NtasiAopBoardJ813) {
-            status = T8152VerifyDvc(State, i, wantDvc);
-            if (!NT_SUCCESS(status))
-                return status;
-        }
+        status = T8152VerifyDvc(State, i, wantDvc);
+        if (!NT_SUCCESS(status))
+            return status;
         State->AmpDvcCurrent[i] = wantDvc;
     }
 
@@ -2907,8 +2929,9 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
 }
 
 /*
- * Synchronize J813 SN012776 hardware state (MUTE vs ACTIVE + DVC ceiling)
- * with the speakerguardd v2 interlock. Caller holds CtrlLock at PASSIVE_LEVEL.
+ * Synchronize SN012776 hardware state (MUTE vs ACTIVE + DVC ceiling)
+ * with the speakerguardd v2 interlock across both T8142 and T8152.
+ * Caller holds CtrlLock at PASSIVE_LEVEL.
  */
 static NTSTATUS T8152Sgv2SyncHardwareLocked(PNTASI_AOP_T8152_STATE State)
 {
@@ -2918,7 +2941,7 @@ static NTSTATUS T8152Sgv2SyncHardwareLocked(PNTASI_AOP_T8152_STATE State)
     UCHAR wantDvc;
     ULONG i;
 
-    if (State == NULL || State->Prof.Board != NtasiAopBoardJ813 || State->Suspended ||
+    if (State == NULL || State->Suspended ||
         !State->AmpsReady || !State->AmpsSdzHigh)
         return STATUS_SUCCESS;
 
@@ -3047,10 +3070,47 @@ static ULONG T8152DrainReportsLocked(PNTASI_AOP_T8152_STATE State,
     return count;
 }
 
+static BOOLEAN T8152AnyChannelActiveLocked(PNTASI_AOP_T8152_STATE st)
+{
+    return (BOOLEAN)(st->ChHpai.Active || st->ChSpkr.Active || st->ChSense.Active ||
+                     st->ChCout.Active || st->ChCin.Active);
+}
+
+/* Start the 2 ms high-resolution DMA timer on demand when any channel becomes
+ * active, and stop it when all channels go idle (zero 500 Hz idle CPU churn). */
+static VOID T8152SyncDmaTimer(PNTASI_AOP_T8152_STATE st)
+{
+    BOOLEAN want;
+    BOOLEAN startNow = FALSE;
+    BOOLEAN stopNow = FALSE;
+
+    if (st == NULL || st->DmaTimer == NULL || st->DmaLock == NULL)
+        return;
+
+    WdfSpinLockAcquire(st->DmaLock);
+    want = T8152AnyChannelActiveLocked(st);
+    if (want && !st->DmaTimerRunning) {
+        st->DmaTimerRunning = TRUE;
+        startNow = TRUE;
+    } else if (!want && st->DmaTimerRunning) {
+        st->DmaTimerRunning = FALSE;
+        stopNow = TRUE;
+    }
+    WdfSpinLockRelease(st->DmaLock);
+
+    if (startNow)
+        (VOID)WdfTimerStart(st->DmaTimer, WDF_REL_TIMEOUT_IN_MS(NTASI_T8152_DMA_TIMER_MS));
+    else if (stopNow)
+        (VOID)WdfTimerStop(st->DmaTimer, FALSE);
+}
+
 static VOID T8152EvtDmaTimer(WDFTIMER Timer)
 {
     PNTASI_AOP_ADAPTER parent = AppleAopGetContext(WdfTimerGetParentObject(Timer));
     PNTASI_AOP_T8152_STATE st;
+    NTASI_T8152_PACKET_NOTIFY notifies[NTASI_T8152_MAX_PENDING_NOTIFIES];
+    ULONG notifyCount = 0u;
+    ULONG ni;
     ULONG done;
     ULONG i;
     ULONGLONG now100ns;
@@ -3068,6 +3128,7 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
         done = T8152DrainReportsLocked(st, &st->ChHpai);
         for (i = 0u; i < done; i++) {
             ULONG slot = st->ChHpai.NextCompleteIdx;
+            ULONG subSlot = st->ChHpai.NextSubmitIdx;
             PUCHAR ptr = st->ChHpai.RingVa + (SIZE_T)slot * st->ChHpai.PeriodBytes;
             KeMemoryBarrier();
             if (st->StreamHooks[NtasiT8152StreamHpai] != NULL) {
@@ -3075,8 +3136,9 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
                                                      ptr, NTASI_T8152_HPAI_PERIOD_FRAMES,
                                                      NtasiT8152StreamHpai);
             }
-            T8152AdmacSubmitDesc(&st->ChHpai, slot);
+            T8152AdmacSubmitDesc(&st->ChHpai, subSlot);
             st->ChHpai.NextCompleteIdx = (slot + 1u) % st->ChHpai.Periods;
+            st->ChHpai.NextSubmitIdx = (subSlot + 1u) % st->ChHpai.Periods;
             st->ChHpai.PeriodsCompleted++;
         }
     }
@@ -3086,6 +3148,7 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
         done = T8152DrainReportsLocked(st, &st->ChSense);
         for (i = 0u; i < done; i++) {
             ULONG slot = st->ChSense.NextCompleteIdx;
+            ULONG subSlot = st->ChSense.NextSubmitIdx;
             const INT16 *ptr = (const INT16 *)(st->ChSense.RingVa +
                                                (SIZE_T)slot * st->ChSense.PeriodBytes);
             KeMemoryBarrier();
@@ -3112,44 +3175,38 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
                 }
             }
 
-            T8152AdmacSubmitDesc(&st->ChSense, slot);
+            T8152AdmacSubmitDesc(&st->ChSense, subSlot);
             st->ChSense.NextCompleteIdx = (slot + 1u) % st->ChSense.Periods;
+            st->ChSense.NextSubmitIdx = (subSlot + 1u) % st->ChSense.Periods;
             st->ChSense.PeriodsCompleted++;
         }
     }
 
-    /* Run speaker safety / speakerguardd v2 lease watchdog tick right here too! */
-    if (st->Prof.Board == NtasiAopBoardJ813) {
-        (VOID)ntasi_sgv2_tick(&st->Sgv2, now100ns);
-        if ((st->Supervisor.tripped || st->Sgv2.hard_fault) && st->AmpsSdzHigh) {
-            ntasi_sgv2_on_hard_fault(&st->Sgv2);
-            T8152EmergencyDropSdz(st, ntasi_spksafe_trip_reason_name(st->Supervisor.trip_mask));
-        }
-    } else if (st->AmpsReady && (st->SpeakerRenderRunning || st->Supervisor.output_active)) {
+    /* Run unified speakerguardd v2 lease watchdog tick across T8142 and T8152. */
+    (VOID)ntasi_sgv2_tick(&st->Sgv2, now100ns);
+    if (st->Prof.SenseFeedsSupervisor && st->AmpsReady &&
+        (st->SpeakerRenderRunning || st->Supervisor.output_active)) {
         (VOID)ntasi_spksafe_supervisor_tick(&st->Supervisor, now100ns);
-        if (st->Supervisor.tripped && st->AmpsSdzHigh) {
-            T8152EmergencyDropSdz(st, ntasi_spksafe_trip_reason_name(st->Supervisor.trip_mask));
-        }
+    }
+    if ((st->Supervisor.tripped || st->Sgv2.hard_fault) && st->AmpsSdzHigh) {
+        ntasi_sgv2_on_hard_fault(&st->Sgv2);
+        T8152EmergencyDropSdz(st, ntasi_spksafe_trip_reason_name(st->Supervisor.trip_mask));
     }
 
-    /* 3. Speaker playback (admac_base_ns TX1/TX0) */
+    /* 3. Speaker playback (admac_base_ns TX1/TX0): fill NextSubmitIdx before
+     * submitting so the freshly queued slot is disjoint from in-flight DMA. */
     if (st->ChSpkr.Active) {
         done = T8152DrainReportsLocked(st, &st->ChSpkr);
         for (i = 0u; i < done; i++) {
             ULONG slot = st->ChSpkr.NextCompleteIdx;
-            PUCHAR ptr = st->ChSpkr.RingVa + (SIZE_T)slot * st->ChSpkr.PeriodBytes;
+            ULONG subSlot = st->ChSpkr.NextSubmitIdx;
+            PUCHAR ptr = st->ChSpkr.RingVa + (SIZE_T)subSlot * st->ChSpkr.PeriodBytes;
             BOOLEAN permitted;
 
-            if (st->Prof.Board == NtasiAopBoardJ813) {
-                permitted = T8152SpeakerOutputPermitted(st) &&
-                            st->AmpsOutputActive &&
-                            !st->Supervisor.tripped &&
-                            ntasi_sgv2_audible_permitted(&st->Sgv2, now100ns);
-            } else {
-                permitted = T8152SpeakerOutputPermitted(st) &&
-                            st->AmpsOutputActive &&
-                            ntasi_spksafe_render_permitted(&st->Supervisor, now100ns);
-            }
+            permitted = T8152SpeakerOutputPermitted(st) &&
+                        st->AmpsOutputActive &&
+                        !st->Supervisor.tripped &&
+                        ntasi_sgv2_audible_permitted(&st->Sgv2, now100ns);
 
             if (permitted && st->StreamHooks[NtasiT8152StreamSpkr] != NULL) {
                 ULONG produced = AppleAopT8152AcxFetchRenderLocked(
@@ -3175,8 +3232,9 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
                 RtlZeroMemory(ptr, st->ChSpkr.PeriodBytes);
             }
             KeMemoryBarrier();
-            T8152AdmacSubmitDesc(&st->ChSpkr, slot);
+            T8152AdmacSubmitDesc(&st->ChSpkr, subSlot);
             st->ChSpkr.NextCompleteIdx = (slot + 1u) % st->ChSpkr.Periods;
+            st->ChSpkr.NextSubmitIdx = (subSlot + 1u) % st->ChSpkr.Periods;
             st->ChSpkr.PeriodsCompleted++;
         }
     }
@@ -3186,7 +3244,8 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
         done = T8152DrainReportsLocked(st, &st->ChCout);
         for (i = 0u; i < done; i++) {
             ULONG slot = st->ChCout.NextCompleteIdx;
-            PUCHAR ptr = st->ChCout.RingVa + (SIZE_T)slot * st->ChCout.PeriodBytes;
+            ULONG subSlot = st->ChCout.NextSubmitIdx;
+            PUCHAR ptr = st->ChCout.RingVa + (SIZE_T)subSlot * st->ChCout.PeriodBytes;
             ULONG produced = 0u;
 
             if (st->StreamHooks[NtasiT8152StreamCout] != NULL) {
@@ -3199,8 +3258,9 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
                               (SIZE_T)(NTASI_T8152_COUT_PERIOD_FRAMES - produced) * 8u);
             }
             KeMemoryBarrier();
-            T8152AdmacSubmitDesc(&st->ChCout, slot);
+            T8152AdmacSubmitDesc(&st->ChCout, subSlot);
             st->ChCout.NextCompleteIdx = (slot + 1u) % st->ChCout.Periods;
+            st->ChCout.NextSubmitIdx = (subSlot + 1u) % st->ChCout.Periods;
             st->ChCout.PeriodsCompleted++;
         }
     }
@@ -3210,6 +3270,7 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
         done = T8152DrainReportsLocked(st, &st->ChCin);
         for (i = 0u; i < done; i++) {
             ULONG slot = st->ChCin.NextCompleteIdx;
+            ULONG subSlot = st->ChCin.NextSubmitIdx;
             PUCHAR ptr = st->ChCin.RingVa + (SIZE_T)slot * st->ChCin.PeriodBytes;
             KeMemoryBarrier();
             if (st->StreamHooks[NtasiT8152StreamCin] != NULL) {
@@ -3217,13 +3278,29 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
                                                      ptr, NTASI_T8152_CIN_PERIOD_FRAMES,
                                                      NtasiT8152StreamCin);
             }
-            T8152AdmacSubmitDesc(&st->ChCin, slot);
+            T8152AdmacSubmitDesc(&st->ChCin, subSlot);
             st->ChCin.NextCompleteIdx = (slot + 1u) % st->ChCin.Periods;
+            st->ChCin.NextSubmitIdx = (subSlot + 1u) % st->ChCin.Periods;
             st->ChCin.PeriodsCompleted++;
         }
     }
 
+    notifyCount = st->PendingNotifyCount;
+    if (notifyCount > NTASI_T8152_MAX_PENDING_NOTIFIES)
+        notifyCount = NTASI_T8152_MAX_PENDING_NOTIFIES;
+    if (notifyCount > 0u) {
+        RtlCopyMemory(notifies, st->PendingNotifies, notifyCount * sizeof(notifies[0]));
+        st->PendingNotifyCount = 0u;
+    }
+
     WdfSpinLockRelease(st->DmaLock);
+
+    for (ni = 0u; ni < notifyCount; ni++) {
+        (VOID)AcxRtStreamNotifyPacketComplete(notifies[ni].Stream,
+                                              notifies[ni].Packet,
+                                              notifies[ni].Qpc);
+        WdfObjectDereference(notifies[ni].Stream);
+    }
 }
 
 static VOID T8152EvtWatchdogTimer(WDFTIMER Timer)
@@ -3237,6 +3314,11 @@ static VOID T8152EvtWatchdogTimer(WDFTIMER Timer)
     st = parent->T8152;
 
     WdfWaitLockAcquire(st->CtrlLock, NULL);
+    /* S12: a tick that ran before the stop could cancel it; it ends here and does not re-arm. */
+    if (st->Sleep.asleep || st->Sleep.lost) {
+        WdfWaitLockRelease(st->CtrlLock);
+        return;
+    }
     st->WatchdogTicks++;
 
     /* 1. 50 ms SN012776 die-temp (>=100 C) & INT_LTCH0 fault tripwire + DVC sync. */
@@ -3288,56 +3370,15 @@ static VOID T8152EvtWatchdogTimer(WDFTIMER Timer)
 
         WdfSpinLockAcquire(st->DmaLock);
         trippedNow = (st->Supervisor.tripped || st->Sgv2.hard_fault) ? TRUE : FALSE;
-        if (trippedNow && st->Prof.Board == NtasiAopBoardJ813)
+        if (trippedNow)
             ntasi_sgv2_on_hard_fault(&st->Sgv2);
         WdfSpinLockRelease(st->DmaLock);
 
         if (trippedNow || st->NeedEmergencyCutoff) {
             T8152EmergencyDropSdz(st, ntasi_spksafe_trip_reason_name(st->Supervisor.trip_mask));
-        } else if (st->Prof.Board == NtasiAopBoardJ813) {
-            /* J813: speakerguardd v2 owns MUTE <-> ACTIVE and DVC ceiling. */
+        } else {
+            /* Unified T8142/T8152: speakerguardd v2 owns MUTE <-> ACTIVE and DVC ceiling. */
             (VOID)T8152Sgv2SyncHardwareLocked(st);
-        } else if (st->SpeakerRenderRunning && T8152SpeakerOutputPermitted(st)) {
-            BOOLEAN armed = FALSE;
-
-            WdfSpinLockAcquire(st->DmaLock);
-            /* Require a fresh sense block within the active lease window before unmuting! */
-            armed = ntasi_spksafe_render_permitted(&st->Supervisor, T8152Now100ns()) ? TRUE : FALSE;
-            WdfSpinLockRelease(st->DmaLock);
-
-            if (armed && !st->AmpsOutputActive && st->AmpsSenseArmed) {
-                /* Supervisor armed! Transition MUTE -> ACTIVE (7 ms ramp). */
-                if (NT_SUCCESS(T8152AmpsEnterActive(st))) {
-                    WdfSpinLockAcquire(st->DmaLock);
-                    ntasi_spksafe_supervisor_set_output_active(&st->Supervisor, true,
-                                                               T8152Now100ns());
-                    WdfSpinLockRelease(st->DmaLock);
-                }
-            } else if (st->AmpsOutputActive) {
-                /* Push any DVC updates from AppleSpeakerSafetyCore; drop SDZ on write error! */
-                for (i = 0u; i < st->Prof.AmpCount; i++) {
-                    UCHAR wantDvc;
-                    WdfSpinLockAcquire(st->DmaLock);
-                    wantDvc = ntasi_spksafe_supervisor_dvc(&st->Supervisor, i);
-                    WdfSpinLockRelease(st->DmaLock);
-                    wantDvc = ntasi_t8152_clamp_dvc(wantDvc, st->Handoff.dvc_floor);
-
-                    if (wantDvc != st->AmpDvcCurrent[i]) {
-                        NTSTATUS wStatus = T8152AmpWriteReg(st,
-                                                            st->Prof.Amps[i].i2c_addr,
-                                                            NTASI_TAS2764_REG_DVC, wantDvc);
-                        if (!NT_SUCCESS(wStatus)) {
-                            WdfSpinLockAcquire(st->DmaLock);
-                            ntasi_spksafe_supervisor_trip(&st->Supervisor,
-                                                          NTASI_SPKSAFE_TRIP_INTERNAL, i);
-                            WdfSpinLockRelease(st->DmaLock);
-                            T8152EmergencyDropSdz(st, "DVC I2C write failure");
-                            break;
-                        }
-                        st->AmpDvcCurrent[i] = wantDvc;
-                    }
-                }
-            }
         }
     }
 
@@ -3452,6 +3493,434 @@ static VOID T8152ArbRelease(PNTASI_AOP_T8152_STATE State, ULONG Ch)
 }
 
 /* ======================================================================== */
+/*  SoC sleep: the AOP role (AppleAopSleepCore.h S1-S18)                    */
+/* ======================================================================== */
+
+/* wdm.h GUID_CONSOLE_DISPLAY_STATE {6FE69556-704A-47A0-8F24-C28D936FDA47}:
+ * 0 off, 1 on, 2 dimmed. */
+static const GUID kT8152ConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u, { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+/*
+ * Sends Msg on Ep, then pumps the mailboxes until the pump sets Bit in SleepAnswers or the sleep
+ * timeout passes. A send the mailbox refuses fails at once. Caller holds CtrlLock.
+ */
+static BOOLEAN T8152SleepSendAwait(PNTASI_AOP_T8152_STATE State, UCHAR Ep, ULONGLONG Msg,
+                                   ULONG Bit)
+{
+    ULONGLONG start = T8152Now100ns();
+    ULONGLONG deadline = start + (ULONGLONG)NTASI_AOP_SLEEP_TIMEOUT_MS * 10000ULL;
+    ULONGLONG lastAct = start;
+
+    State->SleepAnswers &= ~Bit;
+    if (!NT_SUCCESS(T8152MboxSend(&State->Mbox, Ep, Msg)))
+        return FALSE;
+    for (;;) {
+        if (T8152PumpMailboxesOnce(State))
+            lastAct = T8152Now100ns();
+        if ((State->SleepAnswers & Bit) != 0u)
+            return TRUE;
+        if (T8152Now100ns() >= deadline)
+            return FALSE;
+        T8152PollPause(lastAct);
+    }
+}
+
+/* ops.sw: one SLEEP or START, answered by 0x86/0x87 on that endpoint (S4, S8, S13). */
+static bool T8152SleepOpSwitch(void *Ctx, uint8_t Ep, uint64_t Msg)
+{
+    return T8152SleepSendAwait((PNTASI_AOP_T8152_STATE)Ctx, Ep, Msg,
+                               1u << (Ep - NTASI_AOP_SLEEP_EP_FIRST)) != FALSE;
+}
+
+/* ops.ap_power: SET_AP_PWR_STATE on endpoint 0 and the state its answer names (S5, S8). */
+static bool T8152SleepOpApPower(void *Ctx, uint32_t State, uint32_t *Taken)
+{
+    PNTASI_AOP_T8152_STATE st = (PNTASI_AOP_T8152_STATE)Ctx;
+
+    if (!T8152SleepSendAwait(st, 0u, ntasi_aop_mgmt_ap_power(State),
+                             NTASI_T8152_SLEEP_ANSWER_AP))
+        return false;
+    *Taken = st->ApPwrState;
+    return true;
+}
+
+static const struct ntasi_aop_sleep_ops kT8152SleepOps = {
+    T8152SleepOpSwitch,
+    T8152SleepOpApPower,
+};
+
+/* The endpoints the boot started: bit (ep - 0x20). Caller holds CtrlLock. */
+static ULONG T8152SleepStartedMask(PNTASI_AOP_T8152_STATE State)
+{
+    ULONG mask = 0u;
+    ULONG i;
+
+    for (i = 0u; i < NTASI_T8152_AFK_SLOT_COUNT && i < NTASI_AOP_SLEEP_EP_COUNT; i++) {
+        if (State->AfkSlots[i].Started)
+            mask |= 1u << i;
+    }
+    return mask;
+}
+
+/* S1, S6, S14 inputs. Caller holds CtrlLock. */
+static VOID T8152SleepInputs(PNTASI_AOP_T8152_STATE State, struct ntasi_aop_sleep_inputs *In)
+{
+    APPLE_SOC_SLEEP_GATE *gate = State->SleepMember.Gate;
+
+    In->enabled = State->SleepEnabled != FALSE;
+    In->gate_bound = gate != NULL;
+    In->epoch = gate != NULL && gate->EpochActive != 0u &&
+                InterlockedCompareExchange(&State->SleepDisplayOn, 0, 0) == 0;
+    In->booted = State->AopBooted != FALSE && !State->HibernateExit;
+    In->streams_idle = !State->SvcHpai.Running && !State->SvcSpkr.Running &&
+                       !State->SvcCout.Running && !State->SvcCin.Running &&
+                       !State->LeapUp && !State->SpeakerRenderRunning &&
+                       State->McaRefCount == 0u && State->JackClockRefCount == 0u;
+    In->amps_idle = !State->AmpsOutputActive && !State->AmpsSenseArmed;
+}
+
+static VOID T8152SleepPublish(PNTASI_AOP_T8152_STATE State)
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, L"AppleAopSleepV1");
+    ULONG v[19];
+    WDFKEY key = NULL;
+
+    v[0] = 2u; /* layout version: 2 appends v[12..18] */
+    v[1] = (State->Sleep.asleep ? 1u : 0u) | (State->Sleep.ap_idle ? 2u : 0u) |
+           (State->Sleep.lost ? 4u : 0u) | (State->SleepMember.Gate != NULL ? 8u : 0u);
+    v[2] = State->Sleep.sleeps;
+    v[3] = State->Sleep.wakes;
+    v[4] = State->Sleep.stop_failures;
+    v[5] = State->Sleep.wake_failures;
+    v[6] = State->Sleep.losses;
+    v[7] = State->Sleep.last_failed_ep;
+    v[8] = State->ApPwrState; /* the last AP power answer, 16 bits as the core compares it */
+    v[9] = State->SleepLastResult;
+    v[10] = State->SleepLastWake;
+    v[11] = State->SleepColdWakes;
+    v[12] = (ULONG)State->SleepAmpsStatus; /* the amplifiers' last boot init after a wake */
+    v[13] = (ULONG)State->SleepJackStatus; /* the jack codec's */
+    v[14] = State->I2cCtlKept[0];
+    v[15] = State->I2cCtlFound[0];
+    v[16] = State->I2cCtlKept[1];
+    v[17] = State->I2cCtlFound[1];
+    v[18] = State->I2cCtlRestores;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(State->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryAssignValue(key, &valueName, REG_BINARY, (ULONG)sizeof(v), v);
+    WdfRegistryClose(key);
+}
+
+static VOID T8152SleepTimersStart(PNTASI_AOP_T8152_STATE State)
+{
+    (VOID)WdfTimerStart(State->DmaTimer, WDF_REL_TIMEOUT_IN_MS(NTASI_T8152_DMA_TIMER_MS));
+    (VOID)WdfTimerStart(State->WatchdogTimer,
+                        WDF_REL_TIMEOUT_IN_MS(NTASI_T8152_WATCHDOG_TIMER_MS));
+}
+
+/* S11: the amps come back only through their boot init and only if nothing was latched. */
+static VOID T8152SleepAmpsBackLocked(PNTASI_AOP_T8152_STATE State)
+{
+    BOOLEAN back = State->SleepAmpsBack;
+
+    State->SleepAmpsBack = FALSE;
+    if (back && !State->NeedEmergencyCutoff && !State->Supervisor.tripped &&
+        !State->Sgv2.hard_fault)
+        State->SleepAmpsStatus = T8152AmpsInit(State);
+}
+
+/*
+ * S8, S9, S10, S16: the way back. Caller holds SleepLock, not CtrlLock; PASSIVE_LEVEL. The
+ * member's Starting comes first, before any mailbox access.
+ */
+static VOID T8152SleepWake(PNTASI_AOP_T8152_STATE State)
+{
+    enum ntasi_aop_wake_result w;
+    BOOLEAN cold;
+    BOOLEAN run;
+    BOOLEAN suspended;
+
+    if (!State->Sleep.asleep)
+        return;
+    cold = AppleSocSleepMemberStarting(&State->SleepMember) != 0;
+
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+    run = (T8152Read32(State->Mapped[NTASI_T8152_RES_ASC], NTASI_AOP_CPU_CONTROL) &
+           NTASI_AOP_CPU_RUN) != 0u;
+    w = ntasi_aop_sleep_wake(&State->Sleep, run != FALSE, &kT8152SleepOps, State);
+    State->SleepLastWake = (ULONG)w;
+    if (cold)
+        State->SleepColdWakes++;
+    suspended = State->Suspended;
+    if (w == NTASI_AOP_WAKE_WARM && suspended) {
+        /* S17: in D3 the D0 entry brings back the amps, the codec and the timers. */
+        State->SleepSensorResync = TRUE;
+        State->SleepD0Pending = TRUE;
+        State->SleepD0Cold = State->SleepD0Cold || cold;
+    } else if (w == NTASI_AOP_WAKE_WARM) {
+        cold = cold || State->SleepD0Cold;
+        State->SleepD0Pending = FALSE;
+        State->SleepD0Cold = FALSE;
+        State->SleepSensorResync = TRUE;
+        T8152SleepAmpsBackLocked(State);
+        if (cold && State->JackCodecReady) {
+            /* S16: the codec may have lost power; the user's volume is applied at playback. */
+            LONG vol = State->JackDacVolHalfDb;
+            State->SleepJackStatus = T8152JackInit(State);
+            State->JackDacVolHalfDb = vol;
+        }
+        State->WatchdogActive = TRUE;
+    } else {
+        /* S9: amps stay off, timers stay off, nothing more is sent. */
+        State->SleepAmpsBack = FALSE;
+        State->SleepD0Pending = FALSE;
+        State->SleepD0Cold = FALSE;
+        T8152_LOG(DPFLTR_ERROR_LEVEL, "AOP lost power in a SoC sleep; audio is off until reboot");
+    }
+    WdfWaitLockRelease(State->CtrlLock);
+
+    if (w == NTASI_AOP_WAKE_WARM && !suspended)
+        T8152SleepTimersStart(State);
+    T8152SleepPublish(State);
+}
+
+/* S1, S2, S6, S10, S11, S12: decides and acts. Caller holds SleepLock; PASSIVE_LEVEL. */
+static VOID T8152SleepEvaluate(PNTASI_AOP_T8152_STATE State)
+{
+    struct ntasi_aop_sleep_inputs in;
+    enum ntasi_aop_sleep_result r;
+    ULONG mask;
+
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+    T8152SleepInputs(State, &in);
+    if (State->Sleep.asleep) {
+        WdfWaitLockRelease(State->CtrlLock);
+        if (!in.epoch)
+            T8152SleepWake(State); /* S10: the display came on or the epoch is over */
+        return;
+    }
+    mask = T8152SleepStartedMask(State);
+    if (!ntasi_aop_sleep_want(&State->Sleep, &in) || mask == 0u) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return;
+    }
+
+    /* S12: the timers stop outside CtrlLock (the watchdog takes it). A stream cannot start in
+     * between: StreamStart holds SleepLock. */
+    State->WatchdogActive = FALSE;
+    WdfWaitLockRelease(State->CtrlLock);
+    (VOID)WdfTimerStop(State->WatchdogTimer, TRUE);
+    (VOID)WdfTimerStop(State->DmaTimer, TRUE);
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+
+    T8152SleepInputs(State, &in);
+    mask = T8152SleepStartedMask(State);
+    if (!ntasi_aop_sleep_want(&State->Sleep, &in) || mask == 0u) {
+        BOOLEAN suspended = State->Suspended;
+
+        /* S17: in D3 the timers stay stopped until the D0 entry. */
+        if (!suspended)
+            State->WatchdogActive = TRUE;
+        WdfWaitLockRelease(State->CtrlLock);
+        if (!suspended)
+            T8152SleepTimersStart(State);
+        return;
+    }
+
+    /* S11: shut as at release; no cutoff is latched. Remember whether they come back. */
+    State->SleepAmpsBack = State->AmpsReady && State->AmpsSdzHigh &&
+                           !State->NeedEmergencyCutoff && !State->Supervisor.tripped &&
+                           !State->Sgv2.hard_fault;
+    if (State->AmpsSdzHigh) {
+        T8152AmpsShutdown(State);
+        (VOID)T8152GpioSetOutput(State, State->Prof.GpioAmpSdz, FALSE);
+        State->AmpsSdzHigh = FALSE;
+    }
+    State->AmpsReady = FALSE;
+
+    r = ntasi_aop_sleep_enter(&State->Sleep, mask, &kT8152SleepOps, State);
+    State->SleepLastResult = (ULONG)r;
+    if (r == NTASI_AOP_SLEEP_OK) {
+        WdfWaitLockRelease(State->CtrlLock);
+        AppleSocSleepMemberStopped(&State->SleepMember);
+        T8152SleepPublish(State);
+        return;
+    }
+
+    /* S4, S5: the core undid what it stopped; the amps and timers come back too (S17: in D3,
+     * at the D0 entry). */
+    if (State->Suspended) {
+        State->SleepD0Pending = TRUE;
+        WdfWaitLockRelease(State->CtrlLock);
+    } else {
+        T8152SleepAmpsBackLocked(State);
+        State->WatchdogActive = TRUE;
+        WdfWaitLockRelease(State->CtrlLock);
+        T8152SleepTimersStart(State);
+    }
+    T8152_LOG(DPFLTR_WARNING_LEVEL, "AOP sleep refused (result %u, ep 0x%02x)", (ULONG)r,
+              (ULONG)State->Sleep.last_failed_ep);
+    T8152SleepPublish(State);
+}
+
+static VOID T8152EvtSleepWork(WDFWORKITEM WorkItem)
+{
+    PNTASI_AOP_ADAPTER parent = AppleAopGetContext(WdfWorkItemGetParentObject(WorkItem));
+    PNTASI_AOP_T8152_STATE st = (parent != NULL) ? parent->T8152 : NULL;
+
+    if (st == NULL)
+        return;
+    WdfWaitLockAcquire(st->SleepLock, NULL);
+    if (!st->SleepClosing)
+        T8152SleepEvaluate(st);
+    WdfWaitLockRelease(st->SleepLock);
+}
+
+/* S2, S3: asks the worker. Any IRQL <= DISPATCH_LEVEL. */
+static VOID T8152SleepKick(PNTASI_AOP_T8152_STATE State)
+{
+    if (State->SleepWork != NULL && !State->SleepClosing)
+        WdfWorkItemEnqueue(State->SleepWork);
+}
+
+/* S3: the PEP's ANNOUNCE (gate ready) and QUERY (an epoch starts): bind, vote, ask. */
+static VOID T8152SleepGateCallback(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    PNTASI_AOP_T8152_STATE st = (PNTASI_AOP_T8152_STATE)Context;
+
+    if (Argument1 != APPLE_SOC_SLEEP_GATE_ANNOUNCE && Argument1 != APPLE_SOC_SLEEP_GATE_QUERY)
+        return;
+    AppleSocSleepMemberQuery(&st->SleepMember, (APPLE_SOC_SLEEP_GATE *)Argument2);
+    T8152SleepKick(st);
+}
+
+/* S10: the display edge, both ways; the gate's epoch end has no notify of its own. */
+static NTSTATUS T8152SleepDisplayCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength,
+                                          PVOID Context)
+{
+    PNTASI_AOP_T8152_STATE st = (PNTASI_AOP_T8152_STATE)Context;
+
+    if (SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG) ||
+        !IsEqualGUID(SettingGuid, &kT8152ConsoleDisplayState))
+        return STATUS_SUCCESS;
+    (VOID)InterlockedExchange(&st->SleepDisplayOn, (*(const ULONG *)Value != 0u) ? 1 : 0);
+    T8152SleepKick(st);
+    return STATUS_SUCCESS;
+}
+
+/* S14: Services\...\Enum driver key value SocSleep (DWORD, absent = 0 = off). */
+static BOOLEAN T8152ReadSocSleepRegistry(WDFDEVICE Device)
+{
+    DECLARE_CONST_UNICODE_STRING(name, L"SocSleep");
+    WDFKEY key = NULL;
+    ULONG value = 0u;
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DRIVER, KEY_READ,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return FALSE;
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)))
+        value = 0u;
+    WdfRegistryClose(key);
+    return (value != 0u) ? TRUE : FALSE;
+}
+
+/*
+ * S14: last in a bring-up that reached its timers. Without the value, or on a board Linux does
+ * not sleep the AOP on, nothing is registered and the role never votes.
+ */
+static VOID T8152SleepOpen(PNTASI_AOP_T8152_STATE State)
+{
+    APPLE_SOC_SLEEP_GATE *gate = NULL;
+    WDF_WORKITEM_CONFIG wiCfg;
+    WDF_OBJECT_ATTRIBUTES attrs;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name;
+
+    AppleSocSleepMemberInit(&State->SleepMember, APPLE_SOC_ROLE_AOP);
+    (VOID)InterlockedExchange(&State->SleepDisplayOn, 1);
+    if (!State->Prof.SleepInS2idle || !T8152ReadSocSleepRegistry(State->Device))
+        return;
+
+    WDF_WORKITEM_CONFIG_INIT(&wiCfg, T8152EvtSleepWork);
+    wiCfg.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = State->Device;
+    if (!NT_SUCCESS(WdfWorkItemCreate(&wiCfg, &attrs, &State->SleepWork))) {
+        State->SleepWork = NULL;
+        return;
+    }
+    State->SleepEnabled = TRUE;
+
+    RtlInitUnicodeString(&name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &name,
+                               OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE, NULL,
+                               NULL);
+    if (NT_SUCCESS(ExCreateCallback(&State->SleepGateObject, &oa, TRUE, TRUE))) {
+        State->SleepGateRegistration =
+            ExRegisterCallback(State->SleepGateObject, T8152SleepGateCallback, State);
+        if (State->SleepGateRegistration == NULL) {
+            ObDereferenceObject(State->SleepGateObject);
+            State->SleepGateObject = NULL;
+        }
+    } else {
+        State->SleepGateObject = NULL;
+    }
+    if (State->SleepGateObject == NULL) {
+        State->SleepEnabled = FALSE;
+        return;
+    }
+
+    /* Delivers the current state at once; until then the display counts as on. */
+    if (!NT_SUCCESS(PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(State->Device),
+                                                   &kT8152ConsoleDisplayState,
+                                                   T8152SleepDisplayCallback, State,
+                                                   &State->SleepDisplayRegistration)))
+        State->SleepDisplayRegistration = NULL;
+
+    ExNotifyCallback(State->SleepGateObject, APPLE_SOC_SLEEP_GATE_HELLO, &gate);
+    if (gate != NULL)
+        AppleSocSleepMemberQuery(&State->SleepMember, gate);
+    T8152SleepPublish(State);
+    T8152SleepKick(State);
+}
+
+/*
+ * S10: release. No more kicks; the sources go before the worker is flushed; an AOP asleep is
+ * woken before the teardown sends anything. Adapter->T8152 is already NULL, so a late work item
+ * finds nothing.
+ */
+static VOID T8152SleepClose(PNTASI_AOP_T8152_STATE State)
+{
+    if (State->SleepLock != NULL) {
+        WdfWaitLockAcquire(State->SleepLock, NULL);
+        State->SleepClosing = TRUE;
+        WdfWaitLockRelease(State->SleepLock);
+    }
+    if (State->SleepDisplayRegistration != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(State->SleepDisplayRegistration);
+        State->SleepDisplayRegistration = NULL;
+    }
+    if (State->SleepGateRegistration != NULL) {
+        ExUnregisterCallback(State->SleepGateRegistration);
+        State->SleepGateRegistration = NULL;
+    }
+    if (State->SleepGateObject != NULL) {
+        ObDereferenceObject(State->SleepGateObject);
+        State->SleepGateObject = NULL;
+    }
+    if (State->SleepWork != NULL)
+        WdfWorkItemFlush(State->SleepWork);
+    if (State->SleepLock != NULL) {
+        WdfWaitLockAcquire(State->SleepLock, NULL);
+        T8152SleepWake(State);
+        WdfWaitLockRelease(State->SleepLock);
+    }
+}
+
+/* ======================================================================== */
 /*  Stream Start / Stop (PASSIVE_LEVEL, called from ACX callbacks)          */
 /* ======================================================================== */
 
@@ -3463,10 +3932,20 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
     if (State == NULL)
         return STATUS_INVALID_DEVICE_STATE;
 
+    /* S10, S12: check Suspended before waking a sleeping AOP; keep SleepLock -> CtrlLock order. */
+    WdfWaitLockAcquire(State->SleepLock, NULL);
     WdfWaitLockAcquire(State->CtrlLock, NULL);
-
     if (State->Suspended) {
         WdfWaitLockRelease(State->CtrlLock);
+        WdfWaitLockRelease(State->SleepLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    WdfWaitLockRelease(State->CtrlLock);
+    T8152SleepWake(State);
+    WdfWaitLockAcquire(State->CtrlLock, NULL);
+    if (State->Sleep.lost || State->Suspended) { /* S9 */
+        WdfWaitLockRelease(State->CtrlLock);
+        WdfWaitLockRelease(State->SleepLock);
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -3778,8 +4257,7 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
         WdfSpinLockRelease(State->DmaLock);
 
         State->SvcSpkr.Running = TRUE;
-        if (State->Prof.Board == NtasiAopBoardJ813)
-            (VOID)T8152Sgv2SyncHardwareLocked(State);
+        (VOID)T8152Sgv2SyncHardwareLocked(State);
         break;
 
     fail_spkr_pwrd:
@@ -3805,7 +4283,11 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
         break;
     }
 
+    T8152SyncDmaTimer(State);
     WdfWaitLockRelease(State->CtrlLock);
+    WdfWaitLockRelease(State->SleepLock);
+    if (!NT_SUCCESS(status))
+        T8152SleepKick(State); /* S2: a failed start leaves the streams as they were */
     return status;
 }
 
@@ -3946,7 +4428,9 @@ VOID AppleAopT8152StreamStop(PNTASI_AOP_T8152_STATE State,
         break;
     }
 
+    T8152SyncDmaTimer(State);
     WdfWaitLockRelease(State->CtrlLock);
+    T8152SleepKick(State); /* S2: no second QUERY comes for a stream that ends in an epoch */
 }
 
 /* ======================================================================== */
@@ -3954,50 +4438,76 @@ VOID AppleAopT8152StreamStop(PNTASI_AOP_T8152_STATE State,
 /* ======================================================================== */
 
 /* The board is named by the first window: the AOP ASC (J804 0x310600000, J813 0x390600000). */
-static ULONGLONG T8152FirstWindow(WDFCMRESLIST ResourcesTranslated)
+static uint32_t T8152DetectAdtChipId(VOID)
 {
-    ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
-    ULONG i;
+#if defined(_M_ARM64)
+    PHYSICAL_ADDRESS pa;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    PVOID probeMap;
+    uint32_t chipId = 0u;
 
-    for (i = 0u; i < count; i++) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
-            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (desc == NULL)
-            continue;
-        if (desc->Type == CmResourceTypeMemory || desc->Type == CmResourceTypeMemoryLarge) {
-            ULONGLONG startVal = 0ULL;
-            (VOID)RtlCmDecodeMemIoResource(desc, &startVal);
-            return startVal;
-        }
+    pa.QuadPart = (LONGLONG)adtPa;
+    probeMap = MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+    if (probeMap != NULL) {
+        chipId = AppleAdtDetectChipId((const uint8_t *)probeMap, APPLE_ADT_PROBE_BYTES);
+        MmUnmapIoSpace(probeMap, APPLE_ADT_PROBE_BYTES);
     }
-    return 0ULL;
+    return chipId;
+#else
+    return 0u;
+#endif
 }
 
-BOOLEAN AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated)
+static ULONG T8152CountMemoryWindows(WDFCMRESLIST ResourcesTranslated, ULONGLONG *FirstOut)
 {
     ULONG count, i;
     ULONG memCount = 0u;
     ULONGLONG first = 0ULL;
 
+    if (ResourcesTranslated != NULL) {
+        count = WdfCmResourceListGetCount(ResourcesTranslated);
+        for (i = 0u; i < count; i++) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
+                WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+            if (desc == NULL)
+                continue;
+            if (desc->Type == CmResourceTypeMemory || desc->Type == CmResourceTypeMemoryLarge) {
+                if (memCount == 0u)
+                    (VOID)RtlCmDecodeMemIoResource(desc, &first);
+                memCount++;
+            }
+        }
+    }
+    if (FirstOut != NULL)
+        *FirstOut = first;
+    return memCount;
+}
+
+BOOLEAN AppleAopT8152DetectResources(WDFCMRESLIST ResourcesTranslated)
+{
+    ULONGLONG first = 0ULL;
+    ULONG memCount;
+    uint32_t chipId;
+
     if (ResourcesTranslated == NULL)
         return FALSE;
 
-    count = WdfCmResourceListGetCount(ResourcesTranslated);
-    for (i = 0u; i < count; i++) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
-            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (desc == NULL)
-            continue;
-        if (desc->Type == CmResourceTypeMemory || desc->Type == CmResourceTypeMemoryLarge) {
-            if (memCount == 0u)
-                (VOID)RtlCmDecodeMemIoResource(desc, &first);
-            memCount++;
-        }
-    }
+    memCount = T8152CountMemoryWindows(ResourcesTranslated, &first);
+    if (memCount < NTASI_T8152_RES_COUNT)
+        return FALSE;
 
+    chipId = T8152DetectAdtChipId();
+    if (chipId == 0x8152u)
+        return (memCount >= NTASI_T8152_RES_COUNT) ? TRUE : FALSE;
+    if (chipId == 0x8142u)
+        return (memCount >= NTASI_T8142_RES_COUNT) ? TRUE : FALSE;
+    if (chipId != 0u)
+        return FALSE;
+
+    /* Fallback when live ADT is unavailable: match known _CRS window shapes. */
     if (first == NTASI_T8152_ASC_PHYS_BASE && memCount >= NTASI_T8152_RES_COUNT)
         return TRUE;
-    /* Disambiguate 13-window T8142 from 4-window T8132 sharing 0x390600000ULL. */
     if (first == NTASI_T8142_ASC_PHYS_BASE && memCount >= NTASI_T8142_RES_COUNT)
         return TRUE;
     return FALSE;
@@ -4035,6 +4545,7 @@ static VOID T8152SelectBoard(PNTASI_AOP_T8152_STATE State, NTASI_AOP_BOARD Board
         p->SpkrSlots = NTASI_T8142_SPKR_SLOTS;
         p->SenseFrameBytes = NTASI_T8142_SENSE_FRAME_BYTES;
         p->SenseFeedsSupervisor = FALSE;
+        p->SleepInS2idle = TRUE; /* aop.rs HW_CFG_T8142.sleep_in_s2idle */
     } else {
         p->ResCount = NTASI_T8152_RES_COUNT;
         p->GpioAmpSdz = NTASI_T8152_GPIO_AMP_SDZ;
@@ -4109,6 +4620,7 @@ static VOID T8152InitChannelDesc(PNTASI_T8152_DMA_CHANNEL Ch, PVOID AdmacBase,
     Ch->RingDva = Sid0Base + (ULONGLONG)ArenaOffset;
     Ch->PeriodBytes = PeriodBytes;
     Ch->Periods = NTASI_T8152_RING_PERIODS;
+    Ch->InFlight = NTASI_T8152_LOW_LAT_INFLIGHT;
 }
 
 static VOID T8152UnmapResources(PNTASI_AOP_T8152_STATE State)
@@ -4220,7 +4732,9 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
     st->HandoffValid = TRUE;
     if (st->Prof.Board == NtasiAopBoardJ813 &&
         st->Handoff.ext_amp_count == NTASI_T8142_J815_AMP_COUNT) {
-        st->Prof.Amps = ntasi_t8142_j815_amps;
+        st->Prof.Amps = (st->Handoff.ext_board_id == J704_AUDIO_BOARD_ID)
+                            ? ntasi_t8142_j704_amps
+                            : ntasi_t8142_j815_amps;
         st->Prof.AmpCount = NTASI_T8142_J815_AMP_COUNT;
         st->Prof.SpkrSlots = NTASI_T8142_J815_SPKR_SLOTS;
         st->Prof.SpkrFrameBytes = NTASI_T8142_J815_SPKR_FRAME_BYTES;
@@ -4267,6 +4781,7 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
         st->ChHpai.WordBytes = 4u;
         st->ChSpkr.WordBytes = 4u;
         st->ChSense.WordBytes = 2u;
+        st->ChSense.InFlight = NTASI_T8152_RING_PERIODS;
         st->ChCout.WordBytes = 4u;
         st->ChCin.WordBytes = 4u;
     } else {
@@ -4282,6 +4797,7 @@ static NTSTATUS T8152PrepareFirmwareMemory(PNTASI_AOP_T8152_STATE st)
                          TRUE, FALSE, NTASI_T8152_CH_SENSE_RX, NTASI_T8152_NS_SLICE_SPKR,
                          NTASI_T8152_BW_SENSE_RX, st->ArenaVa, st->Handoff.dva_sid0_base,
                          NTASI_T8152_ARENA_SENSE_OFF, NTASI_T8152_SENSE_PERIOD_FRAMES * 24u);
+    st->ChSense.InFlight = NTASI_T8152_RING_PERIODS;
     T8152InitChannelDesc(&st->ChCout, st->Mapped[NTASI_T8152_RES_ADMAC_BASE_NS],
                          TRUE, TRUE, NTASI_T8152_CH_COUT_TX, NTASI_T8152_NS_SLICE_JACK,
                          NTASI_T8152_BW_COUT_TX, st->ArenaVa, st->Handoff.dva_sid0_base,
@@ -4461,7 +4977,8 @@ static VOID T8152ForgetHardware(PNTASI_AOP_T8152_STATE st)
 static VOID T8152StartTimers(PNTASI_AOP_T8152_STATE st)
 {
     st->WatchdogActive = TRUE;
-    (VOID)WdfTimerStart(st->DmaTimer, WDF_REL_TIMEOUT_IN_MS(NTASI_T8152_DMA_TIMER_MS));
+    /* Start the 2 ms high-resolution DMA timer only when a DMA stream is active. */
+    T8152SyncDmaTimer(st);
     (VOID)WdfTimerStart(st->WatchdogTimer,
                         WDF_REL_TIMEOUT_IN_MS(NTASI_T8152_WATCHDOG_TIMER_MS));
 }
@@ -4474,6 +4991,11 @@ static VOID T8152StopTimers(PNTASI_AOP_T8152_STATE st)
         WdfWaitLockAcquire(st->CtrlLock, NULL);
         st->WatchdogActive = FALSE;
         WdfWaitLockRelease(st->CtrlLock);
+    }
+    if (st->DmaLock != NULL) {
+        WdfSpinLockAcquire(st->DmaLock);
+        st->DmaTimerRunning = FALSE;
+        WdfSpinLockRelease(st->DmaLock);
     }
     if (st->DmaTimer != NULL)
         (VOID)WdfTimerStop(st->DmaTimer, TRUE);
@@ -4502,8 +5024,22 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     st->Device = Adapter->Device;
     Adapter->T8152 = st;
     Adapter->IsT8152 = TRUE;
-    T8152SelectBoard(st, (T8152FirstWindow(ResourcesTranslated) == NTASI_T8142_ASC_PHYS_BASE)
-                             ? NtasiAopBoardJ813 : NtasiAopBoardJ804);
+    {
+        ULONGLONG first = 0ULL;
+        ULONG memCount = T8152CountMemoryWindows(ResourcesTranslated, &first);
+        uint32_t chipId = T8152DetectAdtChipId();
+        NTASI_AOP_BOARD board;
+
+        if (chipId == 0x8142u) {
+            board = NtasiAopBoardJ813;
+        } else if (chipId == 0x8152u) {
+            board = NtasiAopBoardJ804;
+        } else {
+            board = (memCount >= NTASI_T8142_RES_COUNT || first == NTASI_T8142_ASC_PHYS_BASE)
+                        ? NtasiAopBoardJ813 : NtasiAopBoardJ804;
+        }
+        T8152SelectBoard(st, board);
+    }
     ntasi_t8152_arbiter_init(&st->BaseNsArbiter);
 
     /* Allocate locks & timers. */
@@ -4519,8 +5055,16 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     if (!NT_SUCCESS(status))
         goto fail;
 
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = Adapter->Device;
+    status = WdfWaitLockCreate(&attrs, &st->SleepLock);
+    if (!NT_SUCCESS(status))
+        goto fail;
+
     WDF_TIMER_CONFIG_INIT_PERIODIC(&timerCfg, T8152EvtDmaTimer, NTASI_T8152_DMA_TIMER_MS);
     timerCfg.AutomaticSerialization = FALSE;
+    timerCfg.UseHighResolutionTimer = WdfTrue;
+    timerCfg.TolerableDelay = 0;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = Adapter->Device;
     attrs.ExecutionLevel = WdfExecutionLevelDispatch;
@@ -4640,6 +5184,9 @@ NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
     st->LastError = (LONG)STATUS_SUCCESS;
     T8152PublishStatusRegistry(st, TRUE);
 
+    /* S14: the SoC-sleep role, off unless the driver key asks for it on a board that has it. */
+    T8152SleepOpen(st);
+
     {
         ULONG id0 = 0u, id1 = 0u;
         if (st->Prof.Board == NtasiAopBoardJ804) {
@@ -4692,6 +5239,8 @@ VOID AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter, WDF_POWER_DEVICE_STATE Pre
 {
     PNTASI_AOP_T8152_STATE st = (Adapter != NULL) ? Adapter->T8152 : NULL;
     enum ntasi_aop_resume_action action = NTASI_AOP_RESUME_LIVE;
+    BOOLEAN sleeping;
+    BOOLEAN broughtBack = FALSE;
     BOOLEAN headphone;
     BOOLEAN headsetMic;
     NTSTATUS status = STATUS_SUCCESS;
@@ -4723,6 +5272,23 @@ VOID AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter, WDF_POWER_DEVICE_STATE Pre
     }
     st->HibernateExit = FALSE;
     st->Suspended = FALSE;
+    /* S17: what a SoC-sleep wake in D3 left for now; while the AOP still sleeps, its wake does it. */
+    if (action != NTASI_AOP_RESUME_LIVE) {
+        st->SleepAmpsBack = FALSE;
+        st->SleepD0Pending = FALSE;
+        st->SleepD0Cold = FALSE;
+    } else if (st->SleepD0Pending && !st->Sleep.asleep) {
+        st->SleepD0Pending = FALSE;
+        broughtBack = TRUE;
+        T8152SleepAmpsBackLocked(st);
+        if (st->SleepD0Cold && st->JackCodecReady) {
+            LONG vol = st->JackDacVolHalfDb;
+            st->SleepJackStatus = T8152JackInit(st);
+            st->JackDacVolHalfDb = vol;
+        }
+        st->SleepD0Cold = FALSE;
+    }
+    sleeping = st->Sleep.asleep && action == NTASI_AOP_RESUME_LIVE;
     if (NT_SUCCESS(status) && !st->AopBooted)
         status = STATUS_DEVICE_NOT_READY; /* alive, but an earlier restart failed */
     if (NT_SUCCESS(status)) {
@@ -4733,6 +5299,8 @@ VOID AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter, WDF_POWER_DEVICE_STATE Pre
     headsetMic = st->JackHeadsetMicPresent;
     WdfWaitLockRelease(st->CtrlLock);
 
+    if (broughtBack)
+        T8152SleepPublish(st);
     if (action != NTASI_AOP_RESUME_LIVE) {
         AppleAopT8152AcxNotifyJackState(st, headphone, headsetMic);
         T8152PublishStatusRegistry(st, FALSE);
@@ -4744,7 +5312,8 @@ VOID AppleAopT8152D0Entry(PNTASI_AOP_ADAPTER Adapter, WDF_POWER_DEVICE_STATE Pre
                   st->Stage, (ULONG)status);
         return;
     }
-    T8152StartTimers(st);
+    if (!sleeping) /* S17: the SoC-sleep wake starts them */
+        T8152StartTimers(st);
 }
 
 static VOID T8152D0ExitState(PNTASI_AOP_T8152_STATE st)
@@ -4770,6 +5339,14 @@ VOID AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernating)
     if (st == NULL)
         return;
 
+    /* S17: hibernation may restart the AOP from the loader's image; a SoC sleep must not span it,
+     * or the wake would restart endpoints of a session that is gone. Woken here, before Suspended. */
+    if (Hibernating && st->SleepLock != NULL) {
+        WdfWaitLockAcquire(st->SleepLock, NULL);
+        T8152SleepWake(st);
+        WdfWaitLockRelease(st->SleepLock);
+    }
+
     T8152D0ExitState(st);
     T8152StopTimers(st);
 
@@ -4780,6 +5357,18 @@ VOID AppleAopT8152D0Exit(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Hibernating)
     st->HibernateExit = Hibernating;
     Adapter->HardwareReady = FALSE;
     WdfWaitLockRelease(st->CtrlLock);
+
+    /* S17: flush/wake any in-flight sleep work only on hibernation (non-hibernating D3 may span
+     * a SoC sleep without revoking APPLE_SOC_ROLE_AOP). */
+    if (Hibernating) {
+        if (st->SleepWork != NULL)
+            WdfWorkItemFlush(st->SleepWork);
+        if (st->SleepLock != NULL) {
+            WdfWaitLockAcquire(st->SleepLock, NULL);
+            T8152SleepWake(st);
+            WdfWaitLockRelease(st->SleepLock);
+        }
+    }
 }
 
 VOID AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
@@ -4803,6 +5392,9 @@ VOID AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
     if (st == NULL)
         return;
 
+    /* S10: the sleep sources go and an AOP asleep is woken before anything below sends. */
+    T8152SleepClose(st);
+
     if (st->BrokerDevice != NULL) {
         PNTASI_AOP_BROKER_CTX broker = T8152BrokerGetContext(st->BrokerDevice);
 
@@ -4825,6 +5417,14 @@ VOID AppleAopT8152ReleaseHardware(PNTASI_AOP_ADAPTER Adapter)
     if (st->SenseStaging != NULL) {
         ExFreePoolWithTag(st->SenseStaging, NTASI_T8152_POOL_TAG);
         st->SenseStaging = NULL;
+    }
+
+    /* S10, 19: the vote goes with the driver; a work item queued before the close has run. */
+    AppleSocSleepMemberLeave(&st->SleepMember);
+    if (st->SleepWork != NULL) {
+        WdfWorkItemFlush(st->SleepWork);
+        WdfObjectDelete(st->SleepWork);
+        st->SleepWork = NULL;
     }
 
     T8152UnmapResources(st);
@@ -5011,10 +5611,12 @@ NTSTATUS AppleAopT8152SensorGetInfo(PNTASI_AOP_T8152_STATE State,
         WdfWaitLockRelease(State->CtrlLock);
         return STATUS_SUCCESS;
     }
-    if (State->AopBooted)
+    /* S10: refused while the AOP sleeps; the poll must not undo the sleep. */
+    if (State->AopBooted && ntasi_aop_sleep_broker_allowed(&State->Sleep))
         (VOID)T8152PumpMailboxesOnce(State);
 
-    OutInfo->Ready = (State->AopBooted && State->AudioServiceFound) ? 1u : 0u;
+    OutInfo->Ready = (State->AopBooted && State->AudioServiceFound &&
+                      ntasi_aop_sleep_broker_allowed(&State->Sleep)) ? 1u : 0u;
     /* T8152 (Setup-Port AOP) sensor services always use EPIC v4 (sub_version=4) even
      * though STD_SERVICE announcements carry sub_version=2 in the outer envelope. */
     OutInfo->EpicSubVersion = 4u;
@@ -5081,7 +5683,8 @@ NTSTATUS AppleAopT8152SensorEpicCall(PNTASI_AOP_T8152_STATE State,
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
 
-    if (State->Suspended || !State->AopBooted) {
+    if (State->Suspended || !State->AopBooted ||
+        !ntasi_aop_sleep_broker_allowed(&State->Sleep)) { /* S10 */
         WdfWaitLockRelease(State->CtrlLock);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -5191,6 +5794,17 @@ NTSTATUS AppleAopT8152SensorPollReports(PNTASI_AOP_T8152_STATE State,
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
     if (State->Suspended || !State->AopBooted) {
+        WdfWaitLockRelease(State->CtrlLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    /*
+     * S10: refused while the AOP sleeps, and once more after each wake. The sensors client takes
+     * the failure as a lost broker: it waits for Ready and configures its sensors again. Without
+     * the extra failure, configure calls refused just before the wake would never be repeated.
+     */
+    if (!ntasi_aop_sleep_broker_allowed(&State->Sleep) || State->SleepSensorResync) {
+        if (ntasi_aop_sleep_broker_allowed(&State->Sleep))
+            State->SleepSensorResync = FALSE;
         WdfWaitLockRelease(State->CtrlLock);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -5415,7 +6029,7 @@ NTSTATUS AppleAopT8152Sgv2ProvisionProfile(PNTASI_AOP_T8152_STATE State,
     }
 
     WdfWaitLockAcquire(State->CtrlLock, NULL);
-    if (State->AdtBoardValid &&
+    if (!State->AdtBoardValid ||
         RtlCompareMemory(Prov->Board, State->AdtBoard, NTASI_MCA_SGV2_BOARD_LEN) !=
             NTASI_MCA_SGV2_BOARD_LEN) {
         WdfWaitLockRelease(State->CtrlLock);

@@ -177,7 +177,8 @@ int cen_core_init(struct cen_core *c,const struct cen_host *h,const struct cen_c
     if(!c || !h || !cfg || c->phase!=CEN_NEW || c->tables.va)return CEN_ARGUMENT;
     if(!h->allocate || !h->release || !h->read32 || !h->write32 || !h->barrier || !h->delay_ms ||
        !h->quiet || !h->prepare || !h->cycle || !h->authenticate)return CEN_ARGUMENT;
-    if(!((cfg->chip==0x8142 && (cfg->board==0x24 || cfg->board==0x26)) || (cfg->chip==0x8152 && cfg->board==0x22)) ||
+    if(!((cfg->chip==0x8142 && (cfg->board==0x24 || cfg->board==0x26)) ||
+         ((cfg->chip==0x8152 || cfg->chip==0x6050 || cfg->chip==0x6051) && cfg->board!=0 && cfg->board<=0xffu)) ||
        cfg->profile!=CEN_CORE_PROFILE || cfg->sid ||
        cfg->rid[0]!=0x100 || cfg->rid[1]!=0x101 || cfg->rid[2]!=0x102 ||
        cfg->iova_base<0x2000000 || cfg->iova_base>UINT64_C(0x100000000)-CEN_CORE_APERTURE ||
@@ -378,9 +379,13 @@ int cen_core_free(struct cen_core *c,unsigned function,uint64_t token) {
     if(c->phase!=CEN_READY || !(c->quiet&(1u<<function)) || !(c->acquired&(1u<<function)))return CEN_STATE;
     for(i=0;i<CEN_CORE_SLOTS;i++)if(c->slots[i].token==token){s=&c->slots[i];break;}
     if(!s || s->owner!=function)return CEN_ARGUMENT;
-    result=idle(c);if(result)return fail(c,result);
-    for(j=0;j<s->pages;j++)*leaf(c,s->page+j)=0;
-    result=flush(c);if(result)return fail(c,result);
+    if(c->installed) {
+        result=idle(c);if(result)return fail(c,result);
+        for(j=0;j<s->pages;j++)*leaf(c,s->page+j)=0;
+        result=flush(c);if(result)return fail(c,result);
+    } else if(c->tables.va) {
+        for(j=0;j<s->pages;j++)*leaf(c,s->page+j)=0;
+    }
     for(j=0;j<s->pages;j++)mark(c,s->page+j,0);
     c->host.release(c->host.context,&s->memory);memset(s,0,sizeof(*s));return CEN_OK;
 }
@@ -404,12 +409,29 @@ unsigned cen_core_abandon_leases(struct cen_core *c) {
     c->acquired=0;
     return dropped;
 }
+int cen_core_standby_quiesce(struct cen_core *c) {
+    uint32_t tcr,ttbr;int result;
+    if(!c || !c->host.quiet || c->phase!=CEN_READY)return CEN_STATE;
+    if(c->standby_clamped)return CEN_OK;
+    if(c->host.quiet(c->host.context,-1))return fail(c,CEN_QUARANTINED);
+    if(c->installed) {
+        result=idle(c);if(result)return fail(c,result);
+        if(write32(c,CEN_DART,0,0xc20,1) || write32(c,CEN_DART,0,0x1000,0))return fail(c,CEN_IO);
+        result=flush(c);if(result)return fail(c,result);
+        if(write32(c,CEN_DART,0,0x1400,0) || fence(c) || read32(c,CEN_DART,0,0x1000,&tcr) ||
+           read32(c,CEN_DART,0,0x1400,&ttbr) || tcr || ttbr)return fail(c,CEN_IO);
+        c->installed=0;
+    }
+    c->standby_clamped=1;
+    c->quiet|=(1u<<1)|(1u<<2);
+    return CEN_OK;
+}
 int cen_core_shutdown(struct cen_core *c) {
     unsigned i;uint32_t tcr,ttbr;int result;
     if(!c || !c->host.quiet || c->phase==CEN_STOPPED)return CEN_STATE;
     if(c->rejected.va || c->rejected.token)return fail(c,CEN_QUARANTINED);
     if(c->acquired)return CEN_STATE; /* Interface references must outlive their consumers. */
-    if(c->host.quiet(c->host.context,-1))return fail(c,CEN_QUARANTINED);
+    if(!c->standby_clamped && c->host.quiet(c->host.context,-1))return fail(c,CEN_QUARANTINED);
     if(c->installed) {
         result=idle(c);if(result)return fail(c,result);
         if(write32(c,CEN_DART,0,0xc20,1) || write32(c,CEN_DART,0,0x1000,0))return fail(c,CEN_IO);

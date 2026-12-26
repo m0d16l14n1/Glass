@@ -67,7 +67,7 @@ static ULONG AppleMcaSafetyResetPin(PNTASI_MCA_ADAPTER Adapter)
 static unsigned int AppleMcaSafetySpeakerCount(PNTASI_MCA_ADAPTER Adapter)
 {
     return Adapter->IsT8103 ? NTASI_TAS5770_J313_AMP_COUNT
-                            : NTASI_SPKSAFE_SPEAKER_COUNT;
+                            : (unsigned int)AppleMcaTas2764AmpCount(Adapter);
 }
 
 /*
@@ -115,13 +115,15 @@ static NTSTATUS AppleMcaSafetyWriteDvc(PNTASI_MCA_ADAPTER Adapter, unsigned int 
     }
 
     {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
         const struct ntasi_tas2764_amp_desc *amp;
         struct ntasi_tas2764_write script[2];
 
-        if (Index >= NTASI_TAS2764_J414S_AMP_COUNT) {
+        if (Index >= ampCount) {
             return STATUS_INVALID_PARAMETER;
         }
-        amp = &ntasi_tas2764_j414s_amps[Index];
+        amp = &amps[Index];
         bus = AppleMcaSafetyBusFor(Adapter, amp->bus_index);
         if (bus == NULL) {
             return STATUS_DEVICE_NOT_READY;
@@ -211,7 +213,18 @@ static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
             continue;
         }
         if (NT_SUCCESS(AppleMcaSafetyWriteDvc(Adapter, i, want))) {
+            const struct ntasi_tas2764_amp_desc *amp =
+                &AppleMcaTas2764Amps(Adapter)[i];
+            PVOID bus = AppleMcaSafetyBusFor(Adapter, amp->bus_index);
+            UCHAR readback = 0;
+
             Adapter->SafetyProgrammedDvc[i] = want;
+            if (bus != NULL &&
+                NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                              NTASI_TAS2764_REG_DVC,
+                                              &readback))) {
+                Adapter->Telemetry.AmpDvcReadback[i] = readback;
+            }
         } else {
             /*
              * We could not make the amplifier quieter.  That is the one failure
@@ -269,8 +282,12 @@ VOID AppleMcaSafetyPollAmps(PNTASI_MCA_ADAPTER Adapter)
         return;
     }
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+
+    for (i = 0; i < ampCount; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &amps[i];
         PVOID bus = AppleMcaSafetyBusFor(Adapter, amp->bus_index);
         UCHAR latched = 0;
         UCHAR temp = 0;
@@ -291,6 +308,7 @@ VOID AppleMcaSafetyPollAmps(PNTASI_MCA_ADAPTER Adapter)
             Adapter->Telemetry.AmpTemp[i] = temp;
             ntasi_spksafe_supervisor_on_die_temp(&Adapter->Safety, i, temp);
         }
+    }
     }
 }
 
@@ -403,7 +421,8 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
      */
     ntasi_spksafe_supervisor_init(&Adapter->Safety, &ntasi_spksafe_j414s_globals,
                                   ntasi_spksafe_j414s_speakers,
-                                  NTASI_TAS2764_DVC_LOCKED, TRUE,
+                                  ntasi_spksafe_default_base_dvc(),
+                                  TRUE,
                                   AppleMcaSafetyNow());
     for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
         Adapter->SafetyProgrammedDvc[i] = 0xFF; /* unknown: force a write */

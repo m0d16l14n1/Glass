@@ -51,52 +51,11 @@
 #define ANE_DART_COUNT                3u
 #define ANE_DART_MAX_COUNT            4u
 
-/* J804 (T8152 / M6) H18 ANE handoff + HVC constants */
+/* T8152 (M6) H18 ANE constants + Gen3 DART TLBI HVC */
 #define ANE_T8152_ENGINE_BASE_PHYS    0x418000000ULL
 #define ANE_T8152_ENGINE_MAP_SIZE     0x1970000u
-#define ANE_T8152_PMGR0_BASE_PHYS     0x300700000ULL
-#define ANE_T8152_PMGR_SUB_PHYS       0x30070C000ULL
-#define ANE_T8152_PSD_BASE_PHYS       0x303A10000ULL
-#define ANE_T8152_HANDOFF_PA          0xF7002C000ULL
-#define ANE_T8152_HANDOFF_SIZE        0x4000u
-#define ANE_T8152_HANDOFF_MAGIC       0x454E384Au /* "J8NE" */
-#define ANE_T8152_MBOX_ALIAS_PA       0xF70034000ULL
-#define ANE_T8152_MBOX_ALIAS_SIZE     0x4000u
-#define ANE_T8152_MEDIA_CAPS_CALL     0x4A384D4544434150ULL /* "J8MEDCAP" */
-#define ANE_T8152_MEDIA_CAPS_ACK      0x4A384D45444F4BULL   /* "J8MEDOK\0" */
-#define ANE_T8152_MEDIA_CAP_ANE       (1ULL << 4)
 #define ANE_T8152_TLBI_CALL           0x414E45544C420001ULL /* "ANETLB\0\1" */
-
-#pragma pack(push, 1)
-typedef struct _ANE_J804_DAPF_ENTRY {
-    uint64_t Start;
-    uint64_t End;
-} ANE_J804_DAPF_ENTRY;
-
-typedef struct _ANE_J804_HANDOFF {
-    uint32_t Magic;
-    uint32_t Version;
-    uint32_t ChipId;
-    uint32_t Flags;
-    uint64_t TextPhys;
-    uint64_t TextIova;
-    uint32_t TextSize;
-    uint32_t TextCrc32;
-    uint64_t DataPhys;
-    uint64_t DataIova;
-    uint32_t DataSize;
-    uint32_t AneType;
-    uint64_t EnginePa;
-    uint64_t MboxAliasPa;
-    uint64_t PsdPa;
-    uint64_t Pmgr0Pa;
-    uint64_t PmgrSubPa;
-    uint64_t TlbiHvcCall;
-    uint32_t DapfCount;
-    uint32_t Reserved;
-    ANE_J804_DAPF_ENTRY Dapf[5];
-} ANE_J804_HANDOFF;
-#pragma pack(pop)
+#define ANE_T8152_POSTMBOX_MIN_SIZE   0x80u
 
 /* PMGR offsets */
 #define ANE_PMGR_SYS_OFF              0x02e8u
@@ -223,7 +182,6 @@ typedef struct _ANE_J804_HANDOFF {
 #define ANE_PEER_SETTLE_QUIET_US      10000ULL
 #define ANE_PEER_SETTLE_LIMIT_US      100000ULL
 #define ANE_PEER_POLL_100NS           (-20000LL)     /* 2 ms */
-#define ANE_PEER_IDLE_100NS           (-1000000LL)   /* 100 ms */
 #define ANE_PEER_REF_WAIT_100NS       (-300000000LL) /* 30 s */
 
 /* H16/H17 command sizes & offsets */
@@ -329,7 +287,7 @@ typedef struct _ANE_SOC_PROFILE {
     BOOLEAN  HasH17Telemetry;
     BOOLEAN  SendPmuBase;
     BOOLEAN  NativeFree;
-    BOOLEAN  UseHandoff;
+    BOOLEAN  DirectTextMap;
     BOOLEAN  UsePmgr2Psd;
     BOOLEAN  UsePostOfficeMbox;
 
@@ -349,6 +307,12 @@ typedef struct _ANE_SOC_PROFILE {
     uint32_t PeerDoorbellOff;
     uint32_t PeerDoorbellValue;
     uint32_t PeerSpillDsid;
+
+    /*
+     * Power the engine off after this long without work; 0 keeps it on. Linux'
+     * autosuspend delay: the next request waits 10-18 ms for a cold boot.
+     */
+    uint32_t IdleOffMs;
 } ANE_SOC_PROFILE;
 
 static const ANE_SOC_PROFILE g_ProfileT8142 = {
@@ -372,6 +336,7 @@ static const ANE_SOC_PROFILE g_ProfileT8142 = {
     L"Apple H17 RTKit",
     L"Apple M5 ANE (T8142 H17)",
     0x1660000u, 1u, 0x0eu,
+    2000u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6030 = {
@@ -395,6 +360,7 @@ static const ANE_SOC_PROFILE g_ProfileT6030 = {
     L"Apple H15 RTKit",
     L"Apple M3 Pro ANE (T6030 H15)",
     0u, 0u, 0u,
+    0u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6031 = {
@@ -418,11 +384,36 @@ static const ANE_SOC_PROFILE g_ProfileT6031 = {
     L"Apple H15 RTKit",
     L"Apple M3 Max ANE (T6031 H15)",
     0u, 0u, 0u,
+    0u,
+};
+
+static const ANE_SOC_PROFILE g_ProfileT6034 = {
+    0x6034u, 15u, 0xe0u, 6u,
+    ANE_T6031_ENGINE_BASE_PHYS, ANE_ENGINE_MAP_SIZE, ANE_T6031_PMGR_BASE_PHYS, ANE_T6031_PMGR_MAP_SIZE,
+    FALSE, 0ULL, 0u,
+    3u, { 0x1800000u, 0x1810000u, 0x1820000u, 0u },
+    0x1804000u, ~3ULL,
+    0x1400044u, 0x1400048u, 0x1408000u,
+    0x1840050u, 0x1844000u, 0x184c000u, 0x1850000u,
+    FALSE, FALSE, FALSE, FALSE, TRUE, FALSE, FALSE, FALSE,
+    0x0520u, 0x05a8u, 0x05a0u, 0x05b8u, 0x05c0u,
+    5u,
+    {
+        { 0x292280520ULL, 0x292280523ULL },
+        { 0x2922805a0ULL, 0x2922805c3ULL },
+        { 0x292829a9cULL, 0x292829a9fULL },
+        { 0x38d468000ULL, 0x38d468003ULL },
+        { 0x40a468000ULL, 0x40a468003ULL },
+    },
+    L"Apple H15 RTKit",
+    L"Apple M3 Max ANE (T6034 H15)",
+    0u, 0u, 0u,
+    0u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT8152 = {
     0x8152u, 18u, 0x310u, 10u,
-    ANE_T8152_ENGINE_BASE_PHYS, ANE_T8152_ENGINE_MAP_SIZE, ANE_T8152_PMGR0_BASE_PHYS, 0x4000u,
+    ANE_T8152_ENGINE_BASE_PHYS, ANE_T8152_ENGINE_MAP_SIZE, 0ULL, 0x4000u,
     FALSE, 0ULL, 0u,
     4u, { 0x1800000u, 0x1820000u, 0x1840000u, 0x1860000u },
     ANE_DAPF_BASE_OFF, ~0ULL,
@@ -441,6 +432,7 @@ static const ANE_SOC_PROFILE g_ProfileT8152 = {
     L"Apple H18 RTKit",
     L"Apple M6 ANE (T8152 H18)",
     0u, 0u, 0u,
+    0u,
 };
 
 typedef struct _ANE_RTK_TX {
@@ -544,6 +536,18 @@ typedef struct _ANE_DEVICE_STATE {
     PUCHAR PwgatePage;
     PUCHAR Pwgate;
     PUCHAR Dart[ANE_DART_MAX_COUNT];
+
+    /* Runtime _CRS / live-ADT MMIO bases & mapped sizes */
+    uint64_t EnginePhys;
+    uint32_t EngineMapSize;
+    uint64_t PmgrPhys;
+    uint32_t PmgrMapSize;
+    uint64_t PmgrSubPhys;
+    uint32_t PmgrSubMapSize;
+    uint64_t PsdPhys;
+    uint32_t PsdMapSize;
+    uint64_t PostMboxPhys;
+    uint32_t PostMboxMapSize;
 
     /* Live ADT info & preloaded firmware snapshots */
     APPLE_ADT_INFO Adt;
@@ -655,6 +659,16 @@ typedef struct _ANE_DEVICE_STATE {
     /* D3: stopped and powered off, nothing may start it before D0. */
     BOOLEAN Suspended;
     BOOLEAN ResumeToReady;
+
+    /*
+     * Idle power-off (Profile->IdleOffMs), changed under Lock. IdleOff: a READY
+     * engine that is powered off until the next request; Stage stays READY and
+     * the programs and their handles stay valid. IdleSince: interrupt time of
+     * the last work, 0 when no power-off is due.
+     */
+    BOOLEAN IdleOff;
+    volatile ULONGLONG IdleSince;
+    uint32_t IdleOffCount;
 } ANE_DEVICE_STATE;
 
 #ifndef APPLE_ANE_MCDM
@@ -942,20 +956,6 @@ AneRtkReceive(_Inout_ ANE_RTK_STATE *Rtk, _In_ uint64_t Word0, _In_ uint64_t Wor
     }
 }
 
-static BOOLEAN
-AneQueryJ804MediaCap(VOID)
-{
-#if defined(_M_ARM64) && defined(__clang__)
-    register ULONGLONG x0 __asm__("x0") = ANE_T8152_MEDIA_CAPS_CALL;
-    register ULONGLONG x1 __asm__("x1") = 0ULL;
-    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
-    return (x0 == ANE_T8152_MEDIA_CAPS_ACK && (x1 & ANE_T8152_MEDIA_CAP_ANE) != 0ULL)
-               ? TRUE : FALSE;
-#else
-    return FALSE;
-#endif
-}
-
 static void
 AneInvokeGen3TlbiHvc(VOID)
 {
@@ -965,6 +965,31 @@ AneInvokeGen3TlbiHvc(VOID)
     __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
     (void)x0;
     (void)x1;
+#endif
+}
+
+static __forceinline void
+AnePostMboxRead128(_In_ PUCHAR Base, _Out_ uint64_t *Lo, _Out_ uint64_t *Hi)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    uint64_t lo = 0ULL, hi = 0ULL;
+    __asm__ __volatile__("ldp %0, %1, [%2]" : "=r"(lo), "=r"(hi) : "r"(Base) : "memory");
+    *Lo = lo;
+    *Hi = hi;
+#else
+    *Lo = AneRd64(Base, 0x00u);
+    *Hi = AneRd64(Base, 0x08u);
+#endif
+}
+
+static __forceinline void
+AnePostMboxWrite128(_In_ PUCHAR Base, _In_ uint64_t Lo, _In_ uint64_t Hi)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    __asm__ __volatile__("stp %0, %1, [%2]" : : "r"(Lo), "r"(Hi), "r"(Base + 0x10u) : "memory");
+#else
+    AneWr64(Base, 0x10u, Lo);
+    AneWr64(Base, 0x18u, Hi);
 #endif
 }
 
@@ -983,9 +1008,9 @@ AnePumpMailbox(_Inout_ ANE_DEVICE_STATE *Dev)
         for (uint32_t i = 0; i < 16u; ++i) {
             if ((AneRd32(mb, 0x20u) & 0x0fu) == 0u)
                 break;
-            uint64_t w0 = AneRd64(mb, 0x00u);
+            uint64_t w0 = 0ULL, w1 = 0ULL;
+            AnePostMboxRead128(mb, &w0, &w1);
             __dsb(_ARM64_BARRIER_SY);
-            uint64_t w1 = AneRd64(mb, 0x08u);
             if (!Dev->Rtk.Failed)
                 AneRtkReceive(&Dev->Rtk, w0, w1);
         }
@@ -993,9 +1018,7 @@ AnePumpMailbox(_Inout_ ANE_DEVICE_STATE *Dev)
             if (((AneRd32(mb, 0x20u) >> 8) & 0x0fu) == 0u)
                 break;
             uint32_t idx = Dev->Rtk.TxRead % RTL_NUMBER_OF(Dev->Rtk.Tx);
-            AneWr64(mb, 0x10u, Dev->Rtk.Tx[idx].Word0);
-            __dsb(_ARM64_BARRIER_SY);
-            AneWr64(mb, 0x18u, Dev->Rtk.Tx[idx].Word1);
+            AnePostMboxWrite128(mb, Dev->Rtk.Tx[idx].Word0, Dev->Rtk.Tx[idx].Word1);
             __dsb(_ARM64_BARRIER_SY);
             Dev->Rtk.TxRead++;
         }
@@ -2575,7 +2598,7 @@ AneBootAndStartup(_Inout_ ANE_DEVICE_STATE *Dev)
     const ANE_SOC_PROFILE *prof = AneProf(Dev);
 
     /* Restore pristine __DATA, zero heap_tail/pool and reset RTKit ep0 state. */
-    if (!prof->UseHandoff && Dev->FwText.Cpu && Dev->PristineText)
+    if (!prof->DirectTextMap && Dev->FwText.Cpu && Dev->PristineText)
         RtlCopyMemory(Dev->FwText.Cpu, Dev->PristineText, Dev->PristineTextSize);
     RtlCopyMemory(Dev->FwData.Cpu, Dev->PristineData, Dev->PristineDataSize);
     if (Dev->FwHeapTail.Cpu)
@@ -3431,50 +3454,6 @@ AneExecuteLocked(_Inout_ ANE_DEVICE_STATE *Dev,
 static NTSTATUS
 AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
 {
-    if ((!Dev->ProfilePinned && AneQueryJ804MediaCap()) || AneProf(Dev)->UseHandoff) {
-        PHYSICAL_ADDRESS hpa;
-        hpa.QuadPart = (LONGLONG)ANE_T8152_HANDOFF_PA;
-        PVOID hva = MmMapIoSpace(hpa, ANE_T8152_HANDOFF_SIZE, MmCached);
-        if (!hva) {
-            Dev->FailStep = 9u;
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        ANE_J804_HANDOFF ho;
-        RtlCopyMemory(&ho, hva, sizeof(ho));
-        MmUnmapIoSpace(hva, ANE_T8152_HANDOFF_SIZE);
-        if (ho.Magic == ANE_T8152_HANDOFF_MAGIC && ho.Version == 1u &&
-            ho.TextPhys != 0ULL && ho.TextSize != 0u &&
-            ho.DataPhys != 0ULL && ho.DataSize != 0u) {
-            Dev->Profile = &g_ProfileT8152;
-            Dev->ProfilePinned = TRUE;
-            RtlZeroMemory(&Dev->Adt, sizeof(Dev->Adt));
-            Dev->Adt.Valid = 1u;
-            Dev->Adt.AdtPhys = ANE_T8152_HANDOFF_PA;
-            Dev->Adt.AneFound = 1u;
-            Dev->Adt.AneType = ho.AneType ? ho.AneType : 0x310u;
-            Dev->Adt.AneText.Phys = ho.TextPhys;
-            Dev->Adt.AneText.Remap = ho.TextIova;
-            Dev->Adt.AneText.Iova = ho.TextIova;
-            Dev->Adt.AneText.Size = ho.TextSize;
-            Dev->Adt.AneData.Phys = ho.DataPhys;
-            Dev->Adt.AneData.Remap = ho.DataIova;
-            Dev->Adt.AneData.Iova = ho.DataIova;
-            Dev->Adt.AneData.Size = ho.DataSize;
-            uint32_t nd = (ho.DapfCount <= APPLE_ADT_MAX_DAPF_RANGES) ? ho.DapfCount : APPLE_ADT_MAX_DAPF_RANGES;
-            Dev->Adt.AneDapfCount = nd;
-            for (uint32_t i = 0; i < nd; ++i) {
-                Dev->Adt.AneDapf[i].Start = ho.Dapf[i].Start;
-                Dev->Adt.AneDapf[i].End = ho.Dapf[i].End;
-            }
-            return STATUS_SUCCESS;
-        }
-        if (AneProf(Dev)->UseHandoff) {
-            Dev->FailStep = 10u;
-            return STATUS_NOT_FOUND;
-        }
-    }
-
-    uint32_t mapBytes = AppleAdtMapBytesForChip(AneProf(Dev)->SocId);
     uint64_t adtPa;
     PHYSICAL_ADDRESS pa;
 #if defined(_M_ARM64)
@@ -3483,20 +3462,68 @@ AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
     adtPa = APPLE_ADT_AURA_EL2_PA_42BIT;
 #endif
     pa.QuadPart = (LONGLONG)adtPa;
+
+    /* Probe prefix first to classify chipId before choosing full ADT map size. */
+    PVOID probe = MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+    if (!probe) {
+        Dev->FailStep = 9u;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    uint32_t detectedChip = AppleAdtDetectChipId((const uint8_t *)probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace(probe, APPLE_ADT_PROBE_BYTES);
+
+    uint32_t mapBytes = AppleAdtMapBytesForChip(detectedChip ? detectedChip : AneProf(Dev)->SocId);
     PVOID va = MmMapIoSpaceEx(pa, mapBytes, PAGE_READONLY);
     if (!va) {
         Dev->FailStep = 9u;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    if (detectedChip == 0u)
+        detectedChip = AppleAdtDetectChipId((const uint8_t *)va, mapBytes);
     int ok = AppleAdtParseBuffer((const uint8_t *)va, mapBytes,
                                  adtPa, &Dev->Adt);
+    APPLE_ADT_ANE_MMIO_RESOURCES adtMmio;
+    RtlZeroMemory(&adtMmio, sizeof(adtMmio));
+    (void)AppleAdtQueryAneMmioResources((const uint8_t *)va, mapBytes, &adtMmio);
     MmUnmapIoSpace(va, mapBytes);
+
     if (ok && Dev->Adt.AneFound) {
         if (!Dev->ProfilePinned) {
-            if (Dev->Adt.AneType == 0xc0u)
+            if (detectedChip == 0x8152u || Dev->Adt.AneType == 0x310u)
+                Dev->Profile = &g_ProfileT8152;
+            else if (detectedChip == 0x6030u || Dev->Adt.AneType == 0xc0u)
                 Dev->Profile = &g_ProfileT6030;
-            else if (Dev->Adt.AneType == 0xe0u)
+            else if (detectedChip == 0x6034u)
+                Dev->Profile = &g_ProfileT6034;
+            else if (detectedChip == 0x6031u || Dev->Adt.AneType == 0xe0u)
                 Dev->Profile = &g_ProfileT6031;
+            else if (detectedChip == 0x8142u)
+                Dev->Profile = &g_ProfileT8142;
+        } else if (Dev->Profile == &g_ProfileT6031 && detectedChip == 0x6034u) {
+            Dev->Profile = &g_ProfileT6034;
+        }
+
+        /* Populate runtime MMIO bases from live ADT unless already supplied by _CRS. */
+        if (Dev->EnginePhys == 0ULL && (adtMmio.ValidMask & APPLE_ADT_ANE_RES_ENGINE) != 0u) {
+            Dev->EnginePhys = adtMmio.EnginePa;
+            if (adtMmio.EngineSize >= 0x1000000ULL && adtMmio.EngineSize <= 0x4000000ULL)
+                Dev->EngineMapSize = (uint32_t)adtMmio.EngineSize;
+        }
+        if (Dev->PostMboxPhys == 0ULL && (adtMmio.ValidMask & APPLE_ADT_ANE_RES_POSTMBOX) != 0u) {
+            Dev->PostMboxPhys = adtMmio.PostOfficeMboxPa;
+            Dev->PostMboxMapSize = ANE_T8152_POSTMBOX_MIN_SIZE;
+        }
+        if (Dev->PsdPhys == 0ULL && (adtMmio.ValidMask & APPLE_ADT_ANE_RES_PSD) != 0u) {
+            Dev->PsdPhys = adtMmio.PsdPa;
+            Dev->PsdMapSize = 0x4000u;
+        }
+        if (Dev->PmgrPhys == 0ULL && (adtMmio.ValidMask & APPLE_ADT_ANE_RES_PMGR0) != 0u) {
+            Dev->PmgrPhys = adtMmio.Pmgr0Pa;
+            Dev->PmgrMapSize = 0x4000u;
+        }
+        if (Dev->PmgrSubPhys == 0ULL && (adtMmio.ValidMask & APPLE_ADT_ANE_RES_PMGR_SUB) != 0u) {
+            Dev->PmgrSubPhys = adtMmio.PmgrSubPa;
+            Dev->PmgrSubMapSize = 0x4000u;
         }
         return STATUS_SUCCESS;
     }
@@ -3520,7 +3547,7 @@ AneSnapshotPreloadedFw(_Inout_ ANE_DEVICE_STATE *Dev)
     }
 
     PHYSICAL_ADDRESS pa;
-    if (!prof->UseHandoff) {
+    if (!prof->DirectTextMap) {
         Dev->PristineText = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, textSz, ANE_POOL_TAG);
         if (!Dev->PristineText) {
             Dev->FailStep = 12u;
@@ -3593,8 +3620,8 @@ AneInitDartAndMappings(_Inout_ ANE_DEVICE_STATE *Dev)
     }
     const ANE_SOC_PROFILE *prof = AneProf(Dev);
     NTSTATUS st;
-    if (prof->UseHandoff) {
-        /* __TEXT is denied from Stage-2 on T8152; map iBoot's physical __TEXT directly RO in DART. */
+    if (prof->DirectTextMap) {
+        /* __TEXT is Stage-2 denied on T8152; map iBoot's physical __TEXT directly RO in DART. */
         uint64_t textAligned = AneAlignUp64(Dev->PristineTextSize, ANE_PAGE_SIZE);
         RtlZeroMemory(&Dev->FwText, sizeof(Dev->FwText));
         st = AneDartMapRange(Dev, textIova, Dev->Adt.AneText.Phys, textAligned,
@@ -3664,6 +3691,7 @@ AneRestartLocked(_Inout_ ANE_DEVICE_STATE *Dev)
     uint32_t failStep = 0u;
     NTSTATUS st = STATUS_SUCCESS;
 
+    Dev->IdleOff = FALSE;
     if (Dev->Powered) {
         st = AneCleanStop(Dev);
         if (!NT_SUCCESS(st))
@@ -3714,12 +3742,15 @@ AneInitHardwareStaged(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t TargetStage)
 
     if (Dev->Suspended)
         return STATUS_DEVICE_NOT_READY;
-    if (Dev->Stage == ANE_STAGE_READY)
+    if (Dev->Stage == ANE_STAGE_READY && !Dev->IdleOff)
         return STATUS_SUCCESS;
 
     NTSTATUS st = STATUS_SUCCESS;
     Dev->FailStep = 0u;
     Dev->LastError = 0u;
+
+    if (Dev->IdleOff)
+        return AneRestartLocked(Dev);
 
     /* The mappings of an earlier start are still there: boot on them, do not make them again. */
     if (Dev->Stage == ANE_STAGE_ERROR && Dev->Pool.Cpu)
@@ -3758,7 +3789,7 @@ AneInitHardwareStaged(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t TargetStage)
     /* Stage 2: Snapshot preloaded firmware, map MMIO apertures, power on. */
     if (Dev->Stage < ANE_STAGE_POWERED) {
         const ANE_SOC_PROFILE *prof = AneProf(Dev);
-        if ((!prof->UseHandoff && !Dev->PristineText) || !Dev->PristineData) {
+        if ((!prof->DirectTextMap && !Dev->PristineText) || !Dev->PristineData) {
             st = AneSnapshotPreloadedFw(Dev);
             if (!NT_SUCCESS(st)) {
                 Dev->LastError = (uint32_t)st;
@@ -3769,35 +3800,55 @@ AneInitHardwareStaged(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t TargetStage)
 
         PHYSICAL_ADDRESS pa;
         if (!Dev->Pmgr) {
-            pa.QuadPart = (LONGLONG)prof->PmgrPhys;
-            Dev->Pmgr = (PUCHAR)MmMapIoSpace(pa, prof->PmgrMapSize, MmNonCached);
+            uint64_t pmgrPa = Dev->PmgrPhys ? Dev->PmgrPhys : prof->PmgrPhys;
+            uint32_t pmgrSz = Dev->PmgrMapSize ? Dev->PmgrMapSize : prof->PmgrMapSize;
+            if (pmgrPa != 0ULL && pmgrSz != 0u) {
+                pa.QuadPart = (LONGLONG)pmgrPa;
+                Dev->Pmgr = (PUCHAR)MmMapIoSpaceEx(pa, pmgrSz, PAGE_READWRITE | PAGE_NOCACHE);
+                if (Dev->Pmgr)
+                    Dev->PmgrMapSize = pmgrSz;
+            }
         }
         if (prof->UsePmgr2Psd) {
-            if (!Dev->Psd) {
-                pa.QuadPart = (LONGLONG)ANE_T8152_PSD_BASE_PHYS;
-                Dev->Psd = (PUCHAR)MmMapIoSpace(pa, 0x4000u, MmNonCached);
+            if (!Dev->Psd && Dev->PsdPhys != 0ULL) {
+                uint32_t psdSz = Dev->PsdMapSize ? Dev->PsdMapSize : 0x4000u;
+                pa.QuadPart = (LONGLONG)Dev->PsdPhys;
+                Dev->Psd = (PUCHAR)MmMapIoSpaceEx(pa, psdSz, PAGE_READWRITE | PAGE_NOCACHE);
+                if (Dev->Psd)
+                    Dev->PsdMapSize = psdSz;
             }
-            if (!Dev->PmgrSub) {
-                pa.QuadPart = (LONGLONG)ANE_T8152_PMGR_SUB_PHYS;
-                Dev->PmgrSub = (PUCHAR)MmMapIoSpace(pa, 0x4000u, MmNonCached);
+            if (!Dev->PmgrSub && Dev->PmgrSubPhys != 0ULL) {
+                uint32_t subSz = Dev->PmgrSubMapSize ? Dev->PmgrSubMapSize : 0x4000u;
+                pa.QuadPart = (LONGLONG)Dev->PmgrSubPhys;
+                Dev->PmgrSub = (PUCHAR)MmMapIoSpaceEx(pa, subSz, PAGE_READWRITE | PAGE_NOCACHE);
+                if (Dev->PmgrSub)
+                    Dev->PmgrSubMapSize = subSz;
             }
         }
-        if (prof->UsePostOfficeMbox && !Dev->PostMbox) {
-            pa.QuadPart = (LONGLONG)ANE_T8152_MBOX_ALIAS_PA;
-            Dev->PostMbox = (PUCHAR)MmMapIoSpace(pa, ANE_T8152_MBOX_ALIAS_SIZE, MmNonCached);
+        if (prof->UsePostOfficeMbox && !Dev->PostMbox && Dev->PostMboxPhys != 0ULL) {
+            uint32_t mboxSz = Dev->PostMboxMapSize ? Dev->PostMboxMapSize : ANE_T8152_POSTMBOX_MIN_SIZE;
+            pa.QuadPart = (LONGLONG)Dev->PostMboxPhys;
+            Dev->PostMbox = (PUCHAR)MmMapIoSpaceEx(pa, mboxSz, PAGE_READWRITE | PAGE_NOCACHE);
+            if (Dev->PostMbox)
+                Dev->PostMboxMapSize = mboxSz;
         }
         if (prof->HasPwgate && !Dev->PwgatePage) {
             pa.QuadPart = (LONGLONG)(prof->PwgatePhys & ~0xfffULL);
-            Dev->PwgatePage = (PUCHAR)MmMapIoSpace(pa, ANE_PWGATE_MAP_SIZE, MmNonCached);
+            Dev->PwgatePage = (PUCHAR)MmMapIoSpaceEx(pa, ANE_PWGATE_MAP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
             if (Dev->PwgatePage)
                 Dev->Pwgate = Dev->PwgatePage + prof->PwgatePageOff;
         }
         if (!Dev->Engine) {
-            pa.QuadPart = (LONGLONG)prof->EnginePhys;
-            Dev->Engine = (PUCHAR)MmMapIoSpace(pa, prof->EngineMapSize, MmNonCached);
-            if (Dev->Engine) {
-                for (uint32_t d = 0; d < prof->DartCount; ++d)
-                    Dev->Dart[d] = Dev->Engine + prof->DartOff[d];
+            uint64_t engPa = Dev->EnginePhys ? Dev->EnginePhys : prof->EnginePhys;
+            uint32_t engSz = Dev->EngineMapSize ? Dev->EngineMapSize : prof->EngineMapSize;
+            if (engPa != 0ULL && engSz != 0u) {
+                pa.QuadPart = (LONGLONG)engPa;
+                Dev->Engine = (PUCHAR)MmMapIoSpaceEx(pa, engSz, PAGE_READWRITE | PAGE_NOCACHE);
+                if (Dev->Engine) {
+                    Dev->EngineMapSize = engSz;
+                    for (uint32_t d = 0; d < prof->DartCount; ++d)
+                        Dev->Dart[d] = Dev->Engine + prof->DartOff[d];
+                }
             }
         }
 
@@ -3916,12 +3967,12 @@ AneCleanupHardware(_Inout_ ANE_DEVICE_STATE *Dev)
 
     for (uint32_t d = 0; d < ANE_DART_MAX_COUNT; ++d)
         Dev->Dart[d] = NULL;
-    if (Dev->Engine) { MmUnmapIoSpace(Dev->Engine, AneProf(Dev)->EngineMapSize); Dev->Engine = NULL; }
-    if (Dev->PostMbox) { MmUnmapIoSpace(Dev->PostMbox, ANE_T8152_MBOX_ALIAS_SIZE); Dev->PostMbox = NULL; }
-    if (Dev->PmgrSub) { MmUnmapIoSpace(Dev->PmgrSub, 0x4000u); Dev->PmgrSub = NULL; }
-    if (Dev->Psd) { MmUnmapIoSpace(Dev->Psd, 0x4000u); Dev->Psd = NULL; }
+    if (Dev->Engine) { MmUnmapIoSpace(Dev->Engine, Dev->EngineMapSize ? Dev->EngineMapSize : AneProf(Dev)->EngineMapSize); Dev->Engine = NULL; }
+    if (Dev->PostMbox) { MmUnmapIoSpace(Dev->PostMbox, Dev->PostMboxMapSize ? Dev->PostMboxMapSize : ANE_T8152_POSTMBOX_MIN_SIZE); Dev->PostMbox = NULL; }
+    if (Dev->PmgrSub) { MmUnmapIoSpace(Dev->PmgrSub, Dev->PmgrSubMapSize ? Dev->PmgrSubMapSize : 0x4000u); Dev->PmgrSub = NULL; }
+    if (Dev->Psd) { MmUnmapIoSpace(Dev->Psd, Dev->PsdMapSize ? Dev->PsdMapSize : 0x4000u); Dev->Psd = NULL; }
     if (Dev->PwgatePage) { MmUnmapIoSpace(Dev->PwgatePage, ANE_PWGATE_MAP_SIZE); Dev->PwgatePage = NULL; Dev->Pwgate = NULL; }
-    if (Dev->Pmgr) { MmUnmapIoSpace(Dev->Pmgr, AneProf(Dev)->PmgrMapSize); Dev->Pmgr = NULL; }
+    if (Dev->Pmgr) { MmUnmapIoSpace(Dev->Pmgr, Dev->PmgrMapSize ? Dev->PmgrMapSize : AneProf(Dev)->PmgrMapSize); Dev->Pmgr = NULL; }
 }
 
 static void
@@ -4014,6 +4065,84 @@ AneFillCapsLocked(_Inout_ ANE_DEVICE_STATE *Dev, _Out_ ANE_CAPS_OUT *Out)
 
 #ifdef APPLE_ANE_MCDM
 
+/* --------------------------------------------------------- Idle Power-Off */
+
+/*
+ * The engine used to stay on from device start to D3. Modern Standby never sends
+ * D3, so ANE_SYS was still on when the SoC was told to sleep. Off after
+ * Profile->IdleOffMs without work, as Linux' autosuspend does; the next request
+ * boots it again and gives it back its programs.
+ */
+
+/* After work, a boot or a detach: the idle time starts now. */
+static void
+AneIdleStartLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    ULONGLONG before = Dev->IdleSince;
+
+    if (AneProf(Dev)->IdleOffMs == 0u || !Dev->PeerPlumbed || !Dev->Powered)
+        return;
+    Dev->IdleSince = KeQueryInterruptTime();
+    /* A thread that already has a limit looks at the new time when it ends. */
+    if (before == 0ULL)
+        KeSetEvent(&Dev->PeerWake, IO_NO_INCREMENT, FALSE);
+}
+
+/* The time left as a relative timeout, 0 when it is over. FALSE: nothing is due. */
+static BOOLEAN
+AneIdleTimeout(_In_ const ANE_DEVICE_STATE *Dev, _Out_ LARGE_INTEGER *Timeout)
+{
+    ULONGLONG since = Dev->IdleSince;
+    ULONGLONG limit = (ULONGLONG)AneProf(Dev)->IdleOffMs * 10000ULL;
+
+    Timeout->QuadPart = 0;
+    if (since == 0ULL)
+        return FALSE;
+    ULONGLONG spent = KeQueryInterruptTime() - since;
+    if (spent < limit)
+        Timeout->QuadPart = -(LONGLONG)(limit - spent);
+    return TRUE;
+}
+
+static void
+AneIdlePowerOffLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    LARGE_INTEGER left;
+    BOOLEAN ready;
+
+    /* A peer's detach and a resume start the time again. */
+    if (!Dev->Powered || Dev->PeerOn || Dev->Suspended) {
+        Dev->IdleSince = 0ULL;
+        return;
+    }
+    if (!AneIdleTimeout(Dev, &left) || left.QuadPart != 0)
+        return;
+
+    ready = Dev->Stage == ANE_STAGE_READY && Dev->Booted;
+    (void)AneCleanStop(Dev);
+    for (uint32_t i = 0; i < ANE_MAX_PROGRAMS; ++i)
+        Dev->Programs[i].OnFirmware = FALSE;
+    Dev->IdleSince = 0ULL;
+    Dev->IdleOff = ready;
+    /* An engine that failed goes off as well, but only an init starts it again. */
+    if (!ready)
+        Dev->Stage = ANE_STAGE_ERROR;
+    Dev->IdleOffCount++;
+}
+
+/* Before anything that needs the engine. */
+static NTSTATUS
+AneWakeLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    if (!Dev->IdleOff)
+        return STATUS_SUCCESS;
+    if (Dev->Suspended)
+        return STATUS_DEVICE_NOT_READY;
+    Dev->FailStep = 0u;
+    Dev->LastError = 0u;
+    return AneRestartLocked(Dev);
+}
+
 NTSTATUS
 AneHwCreate(_Out_ ANE_HW_HANDLE *OutHandle)
 {
@@ -4033,26 +4162,53 @@ AneHwCreate(_Out_ ANE_HW_HANDLE *OutHandle)
 }
 
 VOID
-AneHwConfigureFromResources(_In_ ANE_HW_HANDLE Handle, _In_ uint64_t EnginePhysBase)
+AneHwConfigureFromResourcesEx(
+    _In_ ANE_HW_HANDLE Handle,
+    _In_reads_(WindowCount) const ANE_HW_MEM_WINDOW *Windows,
+    _In_ uint32_t WindowCount)
 {
     ANE_DEVICE_STATE *dev = Handle;
-    if (!dev)
+    if (!dev || !Windows || WindowCount == 0u)
         return;
     ExAcquireFastMutex(&dev->Lock);
-    if (EnginePhysBase == ANE_T6030_ENGINE_BASE_PHYS) {
-        dev->Profile = &g_ProfileT6030;
-        dev->ProfilePinned = TRUE;
-    } else if (EnginePhysBase == ANE_T6031_ENGINE_BASE_PHYS) {
-        dev->Profile = &g_ProfileT6031;
-        dev->ProfilePinned = TRUE;
-    } else if (EnginePhysBase == ANE_ENGINE_BASE_PHYS) {
-        dev->Profile = &g_ProfileT8142;
-        dev->ProfilePinned = TRUE;
-    } else if (EnginePhysBase == ANE_T8152_ENGINE_BASE_PHYS) {
-        dev->Profile = &g_ProfileT8152;
-        dev->ProfilePinned = TRUE;
+    for (uint32_t i = 0u; i < WindowCount; ++i) {
+        uint64_t base = Windows[i].Base;
+        uint32_t len = Windows[i].Length;
+        if (base == 0ULL || len == 0u)
+            continue;
+        if (len >= 0x1000000u && dev->EnginePhys == 0ULL) {
+            dev->EnginePhys = base;
+            dev->EngineMapSize = len;
+            if (base == ANE_T6030_ENGINE_BASE_PHYS) {
+                dev->Profile = &g_ProfileT6030;
+                dev->ProfilePinned = TRUE;
+            } else if (base == ANE_T6031_ENGINE_BASE_PHYS) {
+                dev->Profile = &g_ProfileT6031;
+                dev->ProfilePinned = TRUE;
+            } else if (base == ANE_ENGINE_BASE_PHYS) {
+                dev->Profile = &g_ProfileT8142;
+                dev->ProfilePinned = TRUE;
+            } else if (base == ANE_T8152_ENGINE_BASE_PHYS) {
+                dev->Profile = &g_ProfileT8152;
+                dev->ProfilePinned = TRUE;
+            }
+        } else if (len >= ANE_T8152_POSTMBOX_MIN_SIZE && len <= 0x100u &&
+                   ((base | (uint64_t)len) & 0x7fu) == 0ULL &&
+                   dev->PostMboxPhys == 0ULL) {
+            dev->PostMboxPhys = base;
+            dev->PostMboxMapSize = len;
+        }
     }
     ExReleaseFastMutex(&dev->Lock);
+}
+
+VOID
+AneHwConfigureFromResources(_In_ ANE_HW_HANDLE Handle, _In_ uint64_t EnginePhysBase)
+{
+    ANE_HW_MEM_WINDOW win;
+    win.Base = EnginePhysBase;
+    win.Length = ANE_ENGINE_MAP_SIZE;
+    AneHwConfigureFromResourcesEx(Handle, &win, 1u);
 }
 
 VOID
@@ -4086,6 +4242,7 @@ AneHwInit(_In_ ANE_HW_HANDLE Handle, _In_ uint32_t TargetStage)
         return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&dev->Lock);
     NTSTATUS st = AneInitHardwareStaged(dev, TargetStage);
+    AneIdleStartLocked(dev);
     ExReleaseFastMutex(&dev->Lock);
     return st;
 }
@@ -4131,7 +4288,7 @@ AneHwSuspend(_In_ ANE_HW_HANDLE Handle)
     ExReleaseFastMutex(&dev->Lock);
 }
 
-/* D0 after AneHwSuspend(). An engine that was not running before stays off. */
+/* D0 after AneHwSuspend(). An engine that was off before, also for idleness, stays off. */
 NTSTATUS
 AneHwResume(_In_ ANE_HW_HANDLE Handle)
 {
@@ -4142,10 +4299,11 @@ AneHwResume(_In_ ANE_HW_HANDLE Handle)
     ExAcquireFastMutex(&dev->Lock);
     if (dev->Suspended) {
         dev->Suspended = FALSE;
-        if (dev->ResumeToReady) {
+        if (dev->ResumeToReady && !dev->IdleOff) {
             dev->FailStep = 0u;
             dev->LastError = 0u;
             st = AneRestartLocked(dev);
+            AneIdleStartLocked(dev);
         }
     }
     ExReleaseFastMutex(&dev->Lock);
@@ -4191,9 +4349,12 @@ AneHwDispatch(
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
             ANE_LOAD_PROGRAM_OUT outRes;
+            /* If this fails the load refuses, with its own fail step. */
+            (void)AneWakeLocked(dev);
             status = AneLoadProgramLocked(dev, (const ANE_LOAD_PROGRAM_IN *)InBuf, InLen, &outRes);
             RtlCopyMemory(OutBuf, &outRes, sizeof(outRes));
             written = sizeof(outRes);
+            AneIdleStartLocked(dev);
         }
         break;
 
@@ -4203,8 +4364,10 @@ AneHwDispatch(
             OutLen < sizeof(ANE_EXECUTE_OUT)) {
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
+            (void)AneWakeLocked(dev);
             status = AneExecuteLocked(dev, (const ANE_EXECUTE_IN *)InBuf, InLen,
                                       (ANE_EXECUTE_OUT *)OutBuf, OutLen, &written);
+            AneIdleStartLocked(dev);
         }
         break;
 
@@ -4219,6 +4382,7 @@ AneHwDispatch(
 
     case IOCTL_ANE_POWER_CYCLE:
         status = AnePowerCycleLocked(dev);
+        AneIdleStartLocked(dev);
         if (OutBuf && OutLen >= sizeof(ANE_CAPS_OUT)) {
             AneFillCapsLocked(dev, (ANE_CAPS_OUT *)OutBuf);
             written = sizeof(ANE_CAPS_OUT);
@@ -4230,6 +4394,7 @@ AneHwDispatch(
         if (InBuf && InLen >= sizeof(ANE_INIT_IN))
             target = ((const ANE_INIT_IN *)InBuf)->TargetStage;
         status = AneInitHardwareStaged(dev, target);
+        AneIdleStartLocked(dev);
         if (OutBuf && OutLen >= sizeof(ANE_CAPS_OUT)) {
             AneFillCapsLocked(dev, (ANE_CAPS_OUT *)OutBuf);
             written = sizeof(ANE_CAPS_OUT);
@@ -4292,6 +4457,7 @@ AneHwExecuteExisting(
 
     NTSTATUS st = STATUS_SUCCESS;
     ExAcquireFastMutex(&dev->Lock);
+    (void)AneWakeLocked(dev);
     for (uint32_t i = 0; i < RepeatCount; ++i) {
         ANE_EXECUTE_OUT out;
         uint32_t written = 0u;
@@ -4299,6 +4465,7 @@ AneHwExecuteExisting(
         if (!NT_SUCCESS(st) || out.EventState != 1u)
             break;
     }
+    AneIdleStartLocked(dev);
     ExReleaseFastMutex(&dev->Lock);
     return st;
 }
@@ -4341,7 +4508,10 @@ AnePeerIfAttach(_In_ PVOID EngineContext, _In_ const APPLE_ANE_PEER *Peer,
     ExAcquireFastMutex(&dev->Lock);
     NTSTATUS st = dev->PeerStopping ? STATUS_DEVICE_REMOVED :
                   dev->Suspended ? STATUS_DEVICE_NOT_READY :
-                  AnePeerAttachLocked(dev, Peer, &db, &dbv, Info);
+                  AneWakeLocked(dev);
+    if (NT_SUCCESS(st))
+        st = AnePeerAttachLocked(dev, Peer, &db, &dbv, Info);
+    AneIdleStartLocked(dev);
     if (NT_SUCCESS(st)) {
         dev->PeerRevoke = Peer->Revoke;
         dev->PeerRevokeContext = Peer->Context;
@@ -4367,6 +4537,7 @@ AnePeerIfDetach(_In_ PVOID EngineContext)
     dev->PeerRevoke = NULL;
     dev->PeerRevokeContext = NULL;
     AnePeerDetachLocked(dev);
+    AneIdleStartLocked(dev);
     ExReleaseFastMutex(&dev->Lock);
 }
 
@@ -4415,7 +4586,10 @@ AnePeerCallback(_In_opt_ PVOID CallbackContext, _In_opt_ PVOID Argument1,
 /*
  * Serve the firmware while the peer is attached: the ISP's work comes while
  * no request of ours waits. Woken by the IRQ (DPC) and every 2 ms, since the
- * IRQ line is not guaranteed to be connected.
+ * IRQ line is not guaranteed to be connected. Without a peer there is only the
+ * idle power-off, one wait after the last work; with the engine off there is no
+ * timer, which would keep the SoC from sleeping in standby. Attach sets PeerWake
+ * once PeerOn is set.
  */
 static VOID
 AnePeerThread(_In_ PVOID StartContext)
@@ -4425,14 +4599,18 @@ AnePeerThread(_In_ PVOID StartContext)
 
     for (;;) {
         LARGE_INTEGER timeout;
-        timeout.QuadPart = dev->PeerOn ? ANE_PEER_POLL_100NS : ANE_PEER_IDLE_100NS;
+        BOOLEAN limited = AneIdleTimeout(dev, &timeout);
+        if (dev->PeerOn) {
+            timeout.QuadPart = ANE_PEER_POLL_100NS;
+            limited = TRUE;
+        }
         NTSTATUS wt = KeWaitForMultipleObjects(2u, objs, WaitAny, Executive, KernelMode,
-                                               FALSE, &timeout, NULL);
+                                               FALSE, limited ? &timeout : NULL, NULL);
         if (wt == STATUS_WAIT_0)
             break;
-        if (!dev->PeerOn)
-            continue;
         ExAcquireFastMutex(&dev->Lock);
+        if (!dev->PeerOn)
+            AneIdlePowerOffLocked(dev);
         if (dev->PeerOn) {
             NTSTATUS st = AnePeerServiceLocked(dev);
             if (!NT_SUCCESS(st)) {
@@ -4498,6 +4676,9 @@ AneHwPeerStart(_In_ ANE_HW_HANDLE Handle)
         return st;
     }
     dev->PeerPlumbed = TRUE;
+    ExAcquireFastMutex(&dev->Lock);
+    AneIdleStartLocked(dev);        /* the boot was before this thread */
+    ExReleaseFastMutex(&dev->Lock);
     return STATUS_SUCCESS;
 }
 

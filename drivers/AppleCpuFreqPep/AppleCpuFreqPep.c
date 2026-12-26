@@ -17,6 +17,7 @@
 #include "AppleAdtCore.h"
 #include "AppleCpuFreqCore.h"
 #include "AppleCpuFreqPepIoctl.h"
+#include "AppleSocSleepGateCore.h"
 #include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
 
 #define IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW 0x480008u
@@ -32,6 +33,9 @@
 #define HV_STANDBY_CTL_QUERY        0ULL
 #define HV_STANDBY_CTL_ENTER        1ULL
 #define HV_STANDBY_CTL_EXIT         2ULL
+#define HV_STANDBY_CTL_SOC_SMC_BUFFER 7ULL /* x2: the SMC owner's buffer, 0 = none */
+#define HV_STANDBY_CTL_SOC_MTP_AP_POWER 8ULL /* x2: 0 status, 1 idle, 2 on */
+#define HV_STANDBY_CTL_SOC_DETAIL   11ULL /* bit 63 valid: what the EXIT answer has no room for */
 #define HV_AURASLP_MAGIC            0x41555241534C5000ULL /* "AURASLP\0" */
 #define HV_AURASLP_QUERY            0ULL
 #define HV_AURASLP_PREPARE          1ULL
@@ -59,15 +63,39 @@ typedef struct _APPLE_PEP_CPU {
     volatile LONG IsIdle;
 } APPLE_PEP_CPU;
 
+typedef enum _APPLE_PEP_DVFS_PHASE {
+    ApplePepDvfsIdle = 0,
+    ApplePepDvfsPreBusy = 1,
+    ApplePepDvfsInFlight = 2,
+} APPLE_PEP_DVFS_PHASE;
+
+#define APPLE_PEP_DVFS_FAST_POLL_100NS  (-500LL)   /* 50 us */
+#define APPLE_PEP_DVFS_SLOW_POLL_100NS  (-1500LL)  /* 150 us */
+#define APPLE_PEP_DVFS_FAST_POLL_LIMIT  4u
+
 typedef struct _APPLE_PEP_DOMAIN {
     KSPIN_LOCK Lock;
     volatile PUCHAR Base;
+    ULONG DomainIndex;
     ULONG MinState;
     ULONG MaxState;
     volatile LONG ThermalMaxState;
     ULONG LpmMaxState;              /* Energy Saver ceiling (MaxState = none) */
     volatile LONG PowerCapState;    /* Closed-loop LPM package power budget cap */
     ULONG LastDesiredState;
+    ULONG TargetState;              /* Latest coalesced effective target state */
+    BOOLEAN HasPendingTarget;
+    APPLE_PEP_DVFS_PHASE DvfsPhase;
+    ULONGLONG BeforeReg;            /* Pre-write CLUSTER_PSTATE for readback check */
+    ULONG InFlightState;            /* Step currently in flight in hardware */
+    ULONG64 BusyStartTicks;         /* cntvct_el0 when BUSY wait started */
+    ULONG64 BusyTimeoutTicks;       /* TransitionTimeoutUs in cntvct_el0 ticks */
+    ULONG BusyPolls;
+    ULONG StepsRemaining;
+    BOOLEAN TimerArmed;
+    PEX_TIMER DvfsTimer;            /* EX_TIMER_HIGH_RESOLUTION continuation timer */
+    KTIMER FallbackTimer;           /* Static fallback if ExAllocateTimer fails */
+    KDPC FallbackDpc;
     ULONG Members;
     volatile LONG CurrentState;
     volatile LONG Faulted;
@@ -196,6 +224,39 @@ AuraStandbyCtl(ULONGLONG Op)
 #endif
 }
 
+/* AURASTBY with an argument in x2 (ops 7 and 8). An Aura without the op answers 0. */
+static ULONGLONG
+AuraStandbyCtl2(ULONGLONG Op, ULONGLONG Arg)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    register ULONGLONG x0 __asm__("x0") = HV_STANDBY_CTL_MAGIC;
+    register ULONGLONG x1 __asm__("x1") = Op;
+    register ULONGLONG x2 __asm__("x2") = Arg;
+    __asm__ __volatile__("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    return x0;
+#else
+    UNREFERENCED_PARAMETER(Op);
+    UNREFERENCED_PARAMETER(Arg);
+    return 0;
+#endif
+}
+
+/* AURASTBY op 12: x1 comes back with the SMC's own word. An Aura without the op answers 0. */
+static ULONGLONG
+AuraStandbyCtlWake(PULONGLONG Raw)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    register ULONGLONG x0 __asm__("x0") = HV_STANDBY_CTL_MAGIC;
+    register ULONGLONG x1 __asm__("x1") = APPLE_SOC_GATE_OP_SOC_WAKE;
+    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "memory");
+    *Raw = x0 != 0 ? x1 : 0;
+    return x0;
+#else
+    *Raw = 0;
+    return 0ULL;
+#endif
+}
+
 static ULONGLONG
 AuraSleepCtl(ULONGLONG Op)
 {
@@ -249,6 +310,9 @@ PlatformIdleLeave(VOID)
             InterlockedAdd64(&gPlatformIdleTicks, (LONG64)(now - (ULONG64)start));
     }
 }
+
+static VOID SocGateIdleExit(VOID);
+
 static VOID
 ExecuteAuraDeepWfi(VOID)
 {
@@ -334,6 +398,10 @@ DetectSocProfileFromAdt(VOID)
 
     if (!resolved)
         return NULL;
+    /* Unlock thermal-gated turbo states (e.g. T8103 P13..P15 3096..3204 MHz)
+     * when SMC die thermal keys are configured. Hardware remains clamped to
+     * UnmanagedMaxState (P12) until ThermalMonitorThread confirms live readings. */
+    (void)AppleCpuFreqEnableTurboStates(&gResolvedProfile);
     return &gResolvedProfile.Profile;
 }
 
@@ -418,17 +486,243 @@ WriteClusterPState(const APPLE_PEP_DOMAIN *Domain, ULONGLONG Value)
         (volatile ULONG64 *)(Domain->Base + APPLE_CPUFREQ_PSTATE_OFFSET), Value);
 }
 
-/* Bounded register transition with per-cluster fail-stop latch; caller holds Domain->Lock. */
+static ULONG DomainCapState(ULONG DomainIndex);
+
+static BOOLEAN
+DomainBusyTimedOutLocked(const APPLE_PEP_DOMAIN *Domain, ULONG64 NowTicks)
+{
+    if (Domain->BusyTimeoutTicks != 0ULL)
+        return (NowTicks - Domain->BusyStartTicks) >= Domain->BusyTimeoutTicks;
+    return Domain->BusyPolls >=
+           (AppleCpuFreqTransitionTimeoutUs(gProfile) / 50u) + 8u;
+}
+
+static VOID
+ArmDomainDvfsTimerLocked(APPLE_PEP_DOMAIN *Domain)
+{
+    LONGLONG dueTime;
+
+    if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
+        return;
+    if (Domain->TimerArmed)
+        return;
+
+    dueTime = (Domain->BusyPolls < APPLE_PEP_DVFS_FAST_POLL_LIMIT)
+                  ? APPLE_PEP_DVFS_FAST_POLL_100NS
+                  : APPLE_PEP_DVFS_SLOW_POLL_100NS;
+    Domain->TimerArmed = TRUE;
+    if (Domain->DvfsTimer != NULL) {
+        EXT_SET_PARAMETERS params;
+        ExInitializeSetTimerParameters(&params);
+        (VOID)ExSetTimer(Domain->DvfsTimer, dueTime, 0LL, &params);
+    } else {
+        LARGE_INTEGER due;
+        due.QuadPart = dueTime;
+        (VOID)KeSetTimer(&Domain->FallbackTimer, due, &Domain->FallbackDpc);
+    }
+}
+
+static VOID
+CancelDomainDvfsTimerLocked(APPLE_PEP_DOMAIN *Domain)
+{
+    if (!Domain->TimerArmed)
+        return;
+    Domain->TimerArmed = FALSE;
+    if (Domain->DvfsTimer != NULL) {
+        (VOID)ExCancelTimer(Domain->DvfsTimer, NULL);
+    } else {
+        (VOID)KeCancelTimer(&Domain->FallbackTimer);
+    }
+}
+
+static ULONG
+ComputeEffectiveDomainTargetLocked(ULONG DomainIndex)
+{
+    const APPLE_PEP_DOMAIN *d = &gDomains[DomainIndex];
+    ULONG cap = DomainCapState(DomainIndex);
+    ULONG desired = d->LastDesiredState;
+    ULONG target;
+
+    if (desired < d->MinState || desired > d->MaxState)
+        desired = d->MaxState;
+    target = (desired < cap) ? desired : cap;
+    if (AppleCpuFreqSleepShouldClampMinOpp(&gSleep) ||
+        InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0 ||
+        InterlockedCompareExchange(&gDisplayOff, 0, 0) != 0) {
+        target = d->MinState;
+    }
+    if (target < d->MinState)
+        target = d->MinState;
+    return target;
+}
+
+/*
+ * Non-blocking per-domain DVFS state machine; caller holds Domain->Lock.
+ * Performs at most one MMIO read and one MMIO write per invocation (zero
+ * KeStallExecutionProcessor inside DISPATCH_LEVEL spinlocks). Multi-step
+ * StepUpOnly ramps and BUSY/readback verification continue asynchronously via
+ * the per-domain EX_TIMER_HIGH_RESOLUTION one-shot timer while preserving
+ * fail-stop readback verification and target coalescing across M1-M6.
+ */
 static NTSTATUS
-ApplyDomainPStateLocked(ULONG DomainIndex, ULONG DesiredState)
+AdvanceDomainDvfsLocked(ULONG DomainIndex)
 {
     APPLE_PEP_DOMAIN *d = &gDomains[DomainIndex];
-    ULONG timeoutUs = AppleCpuFreqTransitionTimeoutUs(gProfile);
     ULONGLONG reg;
-    ULONGLONG beforeReg;
-    uint32_t curState = 0u;
-    ULONG spin;
-    ULONG steps;
+    ULONG64 nowTicks;
+
+    if (d->Base == NULL)
+        return STATUS_DEVICE_NOT_READY;
+    if (InterlockedCompareExchange(&d->Faulted, 0, 0) != 0) {
+        d->DvfsPhase = ApplePepDvfsIdle;
+        d->HasPendingTarget = FALSE;
+        CancelDomainDvfsTimerLocked(d);
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
+        d->DvfsPhase = ApplePepDvfsIdle;
+        d->HasPendingTarget = FALSE;
+        CancelDomainDvfsTimerLocked(d);
+        return STATUS_SUCCESS;
+    }
+
+    nowTicks = ReadGenericTimerCount();
+    reg = ReadClusterPState(d);
+
+    /* Phase 1: check any in-flight write or pre-existing BUSY wait.
+     * Always test BUSY == 0 before checking timeout so timer latency past
+     * TransitionTimeoutUs never falsely faults a completed transition. */
+    if (d->DvfsPhase == ApplePepDvfsInFlight) {
+        if ((reg & APPLE_CPUFREQ_PSTATE_BUSY_BIT) != 0ULL) {
+            if (DomainBusyTimedOutLocked(d, nowTicks)) {
+                InterlockedExchange(&d->Faulted, 1);
+                d->DvfsPhase = ApplePepDvfsIdle;
+                d->HasPendingTarget = FALSE;
+                CancelDomainDvfsTimerLocked(d);
+                return STATUS_IO_TIMEOUT;
+            }
+            d->BusyPolls++;
+            ArmDomainDvfsTimerLocked(d);
+            return STATUS_SUCCESS;
+        }
+        if (!AppleCpuFreqVerifyPStateReadback(gProfile, d->BeforeReg, reg,
+                                              d->InFlightState)) {
+            InterlockedExchange(&d->Faulted, 1);
+            d->DvfsPhase = ApplePepDvfsIdle;
+            d->HasPendingTarget = FALSE;
+            CancelDomainDvfsTimerLocked(d);
+            return STATUS_IO_DEVICE_ERROR;
+        }
+        InterlockedExchange(&d->CurrentState, (LONG)d->InFlightState);
+        d->DvfsPhase = ApplePepDvfsIdle;
+        d->BusyPolls = 0u;
+    } else if (d->DvfsPhase == ApplePepDvfsPreBusy) {
+        if ((reg & APPLE_CPUFREQ_PSTATE_BUSY_BIT) != 0ULL) {
+            if (DomainBusyTimedOutLocked(d, nowTicks)) {
+                InterlockedExchange(&d->Faulted, 1);
+                d->DvfsPhase = ApplePepDvfsIdle;
+                d->HasPendingTarget = FALSE;
+                CancelDomainDvfsTimerLocked(d);
+                return STATUS_IO_TIMEOUT;
+            }
+            d->BusyPolls++;
+            ArmDomainDvfsTimerLocked(d);
+            return STATUS_SUCCESS;
+        }
+        d->DvfsPhase = ApplePepDvfsIdle;
+        d->BusyPolls = 0u;
+    }
+
+    /* Phase 2: idle — issue the next step toward the latest coalesced target. */
+    if (!d->HasPendingTarget) {
+        CancelDomainDvfsTimerLocked(d);
+        return STATUS_SUCCESS;
+    }
+
+    /* Re-enforce live thermal/LPM/standby ceilings before each async step so
+     * a concurrent cap reduction can never be overshot mid-ramp. */
+    {
+        ULONG liveCap = DomainCapState(DomainIndex);
+        if (AppleCpuFreqSleepShouldClampMinOpp(&gSleep) ||
+            InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0 ||
+            InterlockedCompareExchange(&gDisplayOff, 0, 0) != 0) {
+            d->TargetState = d->MinState;
+        } else if (d->TargetState > liveCap) {
+            d->TargetState = liveCap;
+        }
+    }
+
+    if (d->TargetState < d->MinState || d->TargetState > d->MaxState) {
+        d->HasPendingTarget = FALSE;
+        CancelDomainDvfsTimerLocked(d);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if ((reg & APPLE_CPUFREQ_PSTATE_BUSY_BIT) != 0ULL) {
+        d->DvfsPhase = ApplePepDvfsPreBusy;
+        d->BusyStartTicks = nowTicks;
+        d->BusyPolls = 0u;
+        ArmDomainDvfsTimerLocked(d);
+        return STATUS_SUCCESS;
+    }
+
+    {
+        uint32_t curState = 0u;
+        uint32_t nextState = 0u;
+        uint64_t nextReg = 0ULL;
+
+        if (!AppleCpuFreqDecodePState(reg, &curState) ||
+            curState < 1u || curState >= APPLE_CPUFREQ_CORE_MAX_STATES) {
+            InterlockedExchange(&d->Faulted, 1);
+            d->HasPendingTarget = FALSE;
+            CancelDomainDvfsTimerLocked(d);
+            return STATUS_IO_DEVICE_ERROR;
+        }
+
+        if (curState == d->TargetState) {
+            InterlockedExchange(&d->CurrentState, (LONG)curState);
+            d->HasPendingTarget = FALSE;
+            CancelDomainDvfsTimerLocked(d);
+            return STATUS_SUCCESS;
+        }
+
+        if (d->StepsRemaining == 0u) {
+            InterlockedExchange(&d->Faulted, 1);
+            d->HasPendingTarget = FALSE;
+            CancelDomainDvfsTimerLocked(d);
+            return STATUS_IO_DEVICE_ERROR;
+        }
+
+        if (!AppleCpuFreqPlanNextStep(gProfile, DomainIndex, curState,
+                                      d->TargetState, &nextState)) {
+            d->HasPendingTarget = FALSE;
+            CancelDomainDvfsTimerLocked(d);
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (!AppleCpuFreqEncodePState(gProfile, DomainIndex, reg, nextState,
+                                      &nextReg)) {
+            d->HasPendingTarget = FALSE;
+            CancelDomainDvfsTimerLocked(d);
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        d->BeforeReg = reg;
+        d->InFlightState = nextState;
+        d->DvfsPhase = ApplePepDvfsInFlight;
+        d->BusyStartTicks = nowTicks;
+        d->BusyPolls = 0u;
+        d->StepsRemaining--;
+
+        WriteClusterPState(d, nextReg);
+        ArmDomainDvfsTimerLocked(d);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+RequestDomainPStateLocked(ULONG DomainIndex, ULONG DesiredState)
+{
+    APPLE_PEP_DOMAIN *d = &gDomains[DomainIndex];
 
     if (d->Base == NULL)
         return STATUS_DEVICE_NOT_READY;
@@ -437,69 +731,56 @@ ApplyDomainPStateLocked(ULONG DomainIndex, ULONG DesiredState)
     if (DesiredState < d->MinState || DesiredState > d->MaxState)
         return STATUS_INVALID_PARAMETER;
 
-    reg = ReadClusterPState(d);
-    for (spin = 0;
-         (reg & APPLE_CPUFREQ_PSTATE_BUSY_BIT) != 0ULL && spin < timeoutUs;
-         spin++) {
-        KeStallExecutionProcessor(1);
-        reg = ReadClusterPState(d);
+    d->TargetState = DesiredState;
+    d->HasPendingTarget = TRUE;
+    d->StepsRemaining = APPLE_CPUFREQ_CORE_MAX_STATES;
+    return AdvanceDomainDvfsLocked(DomainIndex);
+}
+
+static VOID
+DomainDvfsTimerRun(APPLE_PEP_DOMAIN *Domain)
+{
+    KIRQL oldIrql;
+    NTSTATUS st;
+    BOOLEAN wasArmed;
+    BOOLEAN wasFaulted;
+
+    KeAcquireSpinLock(&Domain->Lock, &oldIrql);
+    wasArmed = Domain->TimerArmed;
+    wasFaulted = (InterlockedCompareExchange(&Domain->Faulted, 0, 0) != 0);
+    Domain->TimerArmed = FALSE;
+    st = AdvanceDomainDvfsLocked(Domain->DomainIndex);
+    if (Domain->DvfsPhase == ApplePepDvfsIdle && wasArmed) {
+        if (Domain->DvfsTimer != NULL)
+            (VOID)ExCancelTimer(Domain->DvfsTimer, NULL);
+        else
+            (VOID)KeCancelTimer(&Domain->FallbackTimer);
     }
-    if ((reg & APPLE_CPUFREQ_PSTATE_BUSY_BIT) != 0ULL) {
-        InterlockedExchange(&d->Faulted, 1);
-        return STATUS_IO_TIMEOUT;
+    if (!wasFaulted && !NT_SUCCESS(st)) {
+        Domain->LastStatus = st;
+        Domain->Failures++;
     }
+    KeReleaseSpinLock(&Domain->Lock, oldIrql);
+}
 
-    beforeReg = reg;
-    if (!AppleCpuFreqDecodePState(beforeReg, &curState) ||
-        curState < 1u || curState >= APPLE_CPUFREQ_CORE_MAX_STATES) {
-        InterlockedExchange(&d->Faulted, 1);
-        return STATUS_IO_DEVICE_ERROR;
-    }
+static EXT_CALLBACK DomainDvfsTimerCallback;
+static VOID
+DomainDvfsTimerCallback(PEX_TIMER Timer, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Timer);
+    if (Context != NULL)
+        DomainDvfsTimerRun((APPLE_PEP_DOMAIN *)Context);
+}
 
-    if (curState == DesiredState) {
-        InterlockedExchange(&d->CurrentState, (LONG)DesiredState);
-        return STATUS_SUCCESS;
-    }
-
-    for (steps = 0u; curState != DesiredState && steps < APPLE_CPUFREQ_CORE_MAX_STATES; steps++) {
-        uint32_t nextState = 0u;
-        uint64_t nextReg = 0ULL;
-
-        if (!AppleCpuFreqPlanNextStep(gProfile, DomainIndex, curState,
-                                      DesiredState, &nextState)) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        if (!AppleCpuFreqEncodePState(gProfile, DomainIndex, reg, nextState,
-                                      &nextReg)) {
-            return STATUS_INVALID_PARAMETER;
-        }
-
-        WriteClusterPState(d, nextReg);
-
-        for (spin = 0; spin < timeoutUs; spin++) {
-            reg = ReadClusterPState(d);
-            if ((reg & APPLE_CPUFREQ_PSTATE_BUSY_BIT) == 0ULL)
-                break;
-            KeStallExecutionProcessor(1);
-        }
-
-        if (!AppleCpuFreqVerifyPStateReadback(gProfile, beforeReg, reg,
-                                              nextState)) {
-            InterlockedExchange(&d->Faulted, 1);
-            return ((reg & APPLE_CPUFREQ_PSTATE_BUSY_BIT) != 0ULL)
-                       ? STATUS_IO_TIMEOUT
-                       : STATUS_IO_DEVICE_ERROR;
-        }
-
-        curState = nextState;
-        InterlockedExchange(&d->CurrentState, (LONG)curState);
-    }
-
-    if (curState != DesiredState) {
-        InterlockedExchange(&d->Faulted, 1);
-        return STATUS_IO_DEVICE_ERROR;
-    }
-    return STATUS_SUCCESS;
+static KDEFERRED_ROUTINE DomainDvfsFallbackDpc;
+static VOID
+DomainDvfsFallbackDpc(PKDPC Dpc, PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Argument1);
+    UNREFERENCED_PARAMETER(Argument2);
+    if (Context != NULL)
+        DomainDvfsTimerRun((APPLE_PEP_DOMAIN *)Context);
 }
 
 static ULONG
@@ -547,34 +828,24 @@ DomainCapState(ULONG DomainIndex)
 }
 
 /*
- * After a cap change: step down at once when above the new cap; when the cap
- * rose, go back up to what Windows last asked for (bounded by the cap).
+ * After a cap change: reconcile the coalesced target with the new ceiling
+ * (step down immediately if above, or resume ramping toward LastDesiredState
+ * if the cap rose) without stalling under Domain->Lock.
  */
 static VOID
 ReapplyDomainCap(ULONG DomainIndex, ULONG PrevCap)
 {
     APPLE_PEP_DOMAIN *d = &gDomains[DomainIndex];
-    ULONG cap = DomainCapState(DomainIndex);
-    ULONG cur = ReadDomainCurrentState(DomainIndex);
+    ULONG target;
+    ULONG cur;
     KIRQL oldIrql;
 
-    if (cur <= cap && cap <= PrevCap)
-        return;
+    UNREFERENCED_PARAMETER(PrevCap);
     KeAcquireSpinLock(&d->Lock, &oldIrql);
-    cap = DomainCapState(DomainIndex);
+    target = ComputeEffectiveDomainTargetLocked(DomainIndex);
     cur = ReadDomainCurrentState(DomainIndex);
-    if (cur > cap) {
-        (VOID)ApplyDomainPStateLocked(DomainIndex, cap);
-    } else if (cap > PrevCap) {
-        ULONG desired = d->LastDesiredState;
-        ULONG target;
-
-        if (desired < d->MinState || desired > d->MaxState)
-            desired = d->MaxState;
-        target = (desired < cap) ? desired : cap;
-        if (target > cur)
-            (VOID)ApplyDomainPStateLocked(DomainIndex, target);
-    }
+    if (d->HasPendingTarget || d->TargetState != target || cur != target)
+        (VOID)RequestDomainPStateLocked(DomainIndex, target);
     KeReleaseSpinLock(&d->Lock, oldIrql);
 }
 
@@ -593,7 +864,7 @@ ClampAllDomainsMinOpp(VOID)
             InterlockedCompareExchange(&dom->Faulted, 0, 0) != 0)
             continue;
         KeAcquireSpinLock(&dom->Lock, &oldIrql);
-        (VOID)ApplyDomainPStateLocked(i, dom->MinState);
+        (VOID)RequestDomainPStateLocked(i, dom->MinState);
         KeReleaseSpinLock(&dom->Lock, oldIrql);
     }
 }
@@ -607,8 +878,6 @@ RestoreAllDomainsOpp(VOID)
         return;
     for (i = 0; i < gProfile->DomainCount; i++) {
         APPLE_PEP_DOMAIN *dom = &gDomains[i];
-        ULONG cap;
-        ULONG desired;
         ULONG target;
         KIRQL oldIrql;
 
@@ -616,14 +885,8 @@ RestoreAllDomainsOpp(VOID)
             InterlockedCompareExchange(&dom->Faulted, 0, 0) != 0)
             continue;
         KeAcquireSpinLock(&dom->Lock, &oldIrql);
-        cap = DomainCapState(i);
-        desired = dom->LastDesiredState;
-        if (desired < dom->MinState || desired > dom->MaxState)
-            desired = dom->MaxState;
-        target = (desired < cap) ? desired : cap;
-        if (target < dom->MinState)
-            target = dom->MinState;
-        (VOID)ApplyDomainPStateLocked(i, target);
+        target = ComputeEffectiveDomainTargetLocked(i);
+        (VOID)RequestDomainPStateLocked(i, target);
         KeReleaseSpinLock(&dom->Lock, oldIrql);
     }
 }
@@ -633,6 +896,9 @@ RestoreAllDomainsOpp(VOID)
  * ENTER/EXIT HVCs are strictly ordered and never duplicated or premature.
  * Safe at <= DISPATCH_LEVEL.
  */
+static VOID SocGateEpochStart(VOID);
+static VOID SocGateEpochEnd(VOID);
+
 static BOOLEAN
 UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
                    BOOLEAN UpdateLpe, BOOLEAN NewLowPowerEpoch)
@@ -644,6 +910,8 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
     BOOLEAN wasClamped;
     BOOLEAN clampNow;
     BOOLEAN wakeThread;
+    BOOLEAN socGateStart = FALSE;
+    BOOLEAN socGateEnd = FALSE;
 
     KeAcquireSpinLock(&gSleepLock, &oldIrql);
     wasClamped = AppleCpuFreqSleepShouldClampMinOpp(&gSleep) ? TRUE : FALSE;
@@ -656,25 +924,48 @@ UpdateStandbyEpoch(BOOLEAN UpdateDisplay, BOOLEAN NewDisplayOff,
         bool ok = ((LONGLONG)r >= 0);
         AppleCpuFreqSleepSetPrepared(&gSleep, ok);
         InterlockedExchange(&gAuraSleepPrepared, gSleep.Prepared ? 1 : 0);
-        InterlockedExchange(&gStandbyLastRet, (LONG)r);
+        if (gSleep.HasStandbyWake) {
+            ULONGLONG sr = AuraStandbyCtl(HV_STANDBY_CTL_ENTER);
+            InterlockedExchange(&gStandbyLastRet, (LONG)sr);
+            if (sr == 1ULL)
+                socGateStart = TRUE;
+        } else {
+            InterlockedExchange(&gStandbyLastRet, (LONG)r);
+        }
         InterlockedIncrement(&gStandbyCalls);
     } else if (act == APPLE_CPUFREQ_SLEEP_ACT_SOC_RESUME) {
-        ULONGLONG r = AuraSleepCtl(HV_AURASLP_RESUME);
-        InterlockedExchange(&gAuraSleepPrepared, 0);
-        InterlockedExchange(&gStandbyLastRet, (LONG)r);
+        if (gSleep.HasStandbyWake) {
+            ULONGLONG sr = AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
+            InterlockedExchange(&gStandbyLastRet, (LONG)sr);
+            socGateEnd = TRUE;
+        }
+        {
+            ULONGLONG r = AuraSleepCtl(HV_AURASLP_RESUME);
+            InterlockedExchange(&gAuraSleepPrepared, 0);
+            if (!gSleep.HasStandbyWake)
+                InterlockedExchange(&gStandbyLastRet, (LONG)r);
+        }
         InterlockedIncrement(&gStandbyCalls);
     } else if (act == APPLE_CPUFREQ_SLEEP_ACT_STBY_ENTER) {
         ULONGLONG r = AuraStandbyCtl(HV_STANDBY_CTL_ENTER);
         InterlockedExchange(&gStandbyLastRet, (LONG)r);
         InterlockedIncrement(&gStandbyCalls);
+        if (r == 1ULL)
+            socGateStart = TRUE;
     } else if (act == APPLE_CPUFREQ_SLEEP_ACT_STBY_EXIT) {
         ULONGLONG r = AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
         InterlockedExchange(&gStandbyLastRet, (LONG)r);
         InterlockedIncrement(&gStandbyCalls);
+        socGateEnd = TRUE;
     }
     clampNow = AppleCpuFreqSleepShouldClampMinOpp(&gSleep) ? TRUE : FALSE;
     wakeThread = !AppleCpuFreqSleepShouldPausePoll(&gSleep) ? TRUE : FALSE;
     KeReleaseSpinLock(&gSleepLock, oldIrql);
+
+    if (socGateStart)
+        SocGateEpochStart();
+    else if (socGateEnd)
+        SocGateEpochEnd();
 
     InterlockedExchange(&gDisplayOff, dispOff ? 1 : 0);
     InterlockedExchange(&gStandbyDisplayOff, dispOff ? 1 : 0);
@@ -1019,6 +1310,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
                 __asm__ volatile("dsb sy\n\twfi" ::: "memory");
             }
             PlatformIdleLeave();
+            SocGateIdleExit();
             InterlockedExchange(&cpu->IsIdle, 0);
             InterlockedIncrement64(&gIdleExecutes);
             p->Status = STATUS_SUCCESS;
@@ -1032,6 +1324,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             }
             __asm__ volatile("dsb sy\n\twfi" ::: "memory");
             PlatformIdleLeave();
+            SocGateIdleExit();
             InterlockedExchange(&cpu->IsIdle, 0);
             InterlockedIncrement64(&gIdleExecutes);
             p->Status = STATUS_SUCCESS;
@@ -1045,6 +1338,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             }
             ExecuteAuraDeepWfi();
             PlatformIdleLeave();
+            SocGateIdleExit();
             InterlockedExchange(&cpu->IsIdle, 0);
             InterlockedIncrement64(&gDeepIdleExecutes);
             InterlockedIncrement64(&gIdleExecutes);
@@ -1067,32 +1361,37 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
             (PPEP_PPM_QUERY_FEEDBACK_COUNTERS)Data;
         PPEP_PROCESSOR_FEEDBACK_COUNTER counters;
         ULONG nominalMhz;
+        ULONG nominalPerf;
 
         if (p->Count != 2)
             return FALSE;
         counters = p->Counters;
         RtlZeroMemory(counters, 2 * sizeof(*counters));
         nominalMhz = AppleCpuFreqStateMhz(gProfile, cpu->Domain, d->MaxState);
+        nominalPerf = AppleCpuFreqStatePerf(gProfile, cpu->Domain, d->MaxState);
+        /* Counter 0 reports raw clock frequency (MHz) for Task Manager / PPM frequency;
+         * Counter 1 reports IPC-weighted CPPC performance matching NominalPerformance. */
         counters[0].Type = PROCESSOR_FEEDBACK_TYPE_INSTANTANEOUS;
         counters[0].Counter = PROCESSOR_FEEDBACK_COUNTER_FREQUENCY;
         counters[0].NominalRate = nominalMhz;
         counters[1].Type = PROCESSOR_FEEDBACK_TYPE_INSTANTANEOUS;
         counters[1].Counter = PROCESSOR_FEEDBACK_COUNTER_PERFORMANCE;
-        counters[1].NominalRate = nominalMhz;
-        return nominalMhz != 0;
+        counters[1].NominalRate = nominalPerf;
+        return (nominalMhz != 0u && nominalPerf != 0u);
     }
     case PEP_NOTIFY_PPM_FEEDBACK_READ: {
         PPEP_PPM_FEEDBACK_READ p = (PPEP_PPM_FEEDBACK_READ)Data;
         ULONG curState;
-        ULONG curMhz;
 
         if (p->CounterIndex > 1)
             return FALSE;
         curState = ReadDomainCurrentState(cpu->Domain);
         if (curState < d->MinState || curState > d->MaxState)
             return FALSE;
-        curMhz = AppleCpuFreqStateMhz(gProfile, cpu->Domain, curState);
-        p->InstantaneousValue = curMhz;
+        if (p->CounterIndex == 0u)
+            p->InstantaneousValue = AppleCpuFreqStateMhz(gProfile, cpu->Domain, curState);
+        else
+            p->InstantaneousValue = AppleCpuFreqStatePerf(gProfile, cpu->Domain, curState);
         return p->InstantaneousValue != 0;
     }
     case PEP_NOTIFY_PPM_PERF_CONSTRAINTS: {
@@ -1101,7 +1400,7 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         ULONG cap = DomainCapState(cpu->Domain);
         if (thermal < d->MinState || thermal > d->MaxState)
             thermal = d->MaxState;
-        p->GuaranteedPerformanceLimit = AppleCpuFreqStateMhz(gProfile, cpu->Domain, cap);
+        p->GuaranteedPerformanceLimit = AppleCpuFreqStatePerf(gProfile, cpu->Domain, cap);
         p->LimitReasons = ((thermal < d->MaxState) ? PERFORMANCE_LIMIT_THERMAL : 0u) |
                           ((cap < thermal) ? PERFORMANCE_LIMIT_POWER : 0u);
         return TRUE;
@@ -1111,35 +1410,35 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
     case PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES: {
         PPEP_PPM_QUERY_PERF_CAPABILITIES p =
             (PPEP_PPM_QUERY_PERF_CAPABILITIES)Data;
-        const APPLE_CPUFREQ_DOMAIN_DESC *desc = &gProfile->Domains[cpu->Domain];
-        ULONG maxMhz = AppleCpuFreqStateMhz(gProfile, cpu->Domain, d->MaxState);
-        p->HighestPerformance = maxMhz;
-        p->NominalPerformance = maxMhz;
-        p->LowestNonlinearPerformance =
-            AppleCpuFreqStateMhz(gProfile, cpu->Domain, desc->LowestNonlinearState);
-        p->LowestPerformance = AppleCpuFreqStateMhz(gProfile, cpu->Domain, d->MinState);
+        APPLE_CPUFREQ_PERF_CAPS caps;
+        if (!AppleCpuFreqQueryPerfCaps(gProfile, cpu->Domain, &caps))
+            return FALSE;
+        p->HighestPerformance = caps.HighestPerformance;
+        p->NominalPerformance = caps.NominalPerformance;
+        p->LowestNonlinearPerformance = caps.LowestNonlinearPerformance;
+        p->LowestPerformance = caps.LowestPerformance;
         p->DomainId = cpu->Domain;
         p->DomainMembers = d->Members;
         return TRUE;
     }
     case PEP_NOTIFY_PPM_PERF_SET: {
         PPEP_PPM_PERF_SET p = (PPEP_PPM_PERF_SET)Data;
-        ULONG minMhz = AppleCpuFreqStateMhz(gProfile, cpu->Domain, d->MinState);
-        ULONG maxMhz = AppleCpuFreqStateMhz(gProfile, cpu->Domain, d->MaxState);
-        ULONG loMhz = p->MinimumPerformance;
-        ULONG hiMhz = p->MaximumPerformance;
-        ULONG wantMhz = p->DesiredPerformance;
+        ULONG minPerf = AppleCpuFreqStatePerf(gProfile, cpu->Domain, d->MinState);
+        ULONG maxPerf = AppleCpuFreqStatePerf(gProfile, cpu->Domain, d->MaxState);
+        ULONG loPerf = p->MinimumPerformance;
+        ULONG hiPerf = p->MaximumPerformance;
+        ULONG wantPerf = p->DesiredPerformance;
         ULONG desiredState;
         NTSTATUS st;
 
-        if (loMhz < minMhz) loMhz = minMhz;
-        if (hiMhz > maxMhz) hiMhz = maxMhz;
-        if (hiMhz < minMhz) hiMhz = minMhz;
-        if (loMhz > hiMhz)  loMhz = hiMhz;
-        if (wantMhz < loMhz) wantMhz = loMhz;
-        if (wantMhz > hiMhz) wantMhz = hiMhz;
+        if (loPerf < minPerf) loPerf = minPerf;
+        if (hiPerf > maxPerf) hiPerf = maxPerf;
+        if (hiPerf < minPerf) hiPerf = minPerf;
+        if (loPerf > hiPerf)  loPerf = hiPerf;
+        if (wantPerf < loPerf) wantPerf = loPerf;
+        if (wantPerf > hiPerf) wantPerf = hiPerf;
 
-        desiredState = AppleCpuFreqMhzToNearestState(gProfile, cpu->Domain, wantMhz);
+        desiredState = AppleCpuFreqPerfToNearestState(gProfile, cpu->Domain, wantPerf);
         if (desiredState < d->MinState)
             desiredState = d->MinState;
         if (desiredState > d->MaxState)
@@ -1150,7 +1449,6 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
 
         {
             KIRQL oldIrql;
-            ULONG thermalCap;
             ULONG aggState = desiredState;
             ULONG targetState;
             ULONG i;
@@ -1171,26 +1469,22 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
                 }
             }
             d->LastDesiredState = aggState;
-            thermalCap = DomainCapState(cpu->Domain);
-            targetState = (aggState < thermalCap) ? aggState : thermalCap;
-            if (AppleCpuFreqSleepShouldClampMinOpp(&gSleep) ||
-                InterlockedCompareExchange(&gLowPowerEpoch, 0, 0) != 0 ||
-                InterlockedCompareExchange(&gDisplayOff, 0, 0) != 0)
-                targetState = d->MinState;
-            st = ApplyDomainPStateLocked(cpu->Domain, targetState);
+            targetState = ComputeEffectiveDomainTargetLocked(cpu->Domain);
+            st = RequestDomainPStateLocked(cpu->Domain, targetState);
             d->LastStatus = st;
             d->Requests++;
             if (!NT_SUCCESS(st))
                 d->Failures++;
             KeReleaseSpinLock(&d->Lock, oldIrql);
-        }
 
-        if (NT_SUCCESS(st)) {
-            ULONG granted = ReadDomainCurrentState(cpu->Domain);
-            p->DesiredPerformance = AppleCpuFreqStateMhz(gProfile, cpu->Domain, granted);
-        } else {
-            p->DesiredPerformance =
-                AppleCpuFreqStateMhz(gProfile, cpu->Domain, ReadDomainCurrentState(cpu->Domain));
+            if (NT_SUCCESS(st)) {
+                p->DesiredPerformance =
+                    AppleCpuFreqStatePerf(gProfile, cpu->Domain, targetState);
+            } else {
+                p->DesiredPerformance =
+                    AppleCpuFreqStatePerf(gProfile, cpu->Domain,
+                                          ReadDomainCurrentState(cpu->Domain));
+            }
         }
         return TRUE;
     }
@@ -1208,6 +1502,36 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
 
 /* -- Passive-level SMC thermal protection thread --------------------------- */
 
+static NTSTATUS
+SmcDiagCall(
+    PFILE_OBJECT FileObj,
+    PDEVICE_OBJECT DevObj,
+    const APPLE_SMCGPIO_DIAG_IN *InBuf,
+    APPLE_SMCGPIO_DIAG_OUT *OutBuf)
+{
+    KEVENT evt;
+    IO_STATUS_BLOCK iosb;
+    PIRP irp;
+    NTSTATUS status;
+
+    RtlZeroMemory(OutBuf, sizeof(*OutBuf));
+    KeInitializeEvent(&evt, NotificationEvent, FALSE);
+    irp = IoBuildDeviceIoControlRequest(
+        IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW,
+        DevObj, (PVOID)InBuf, sizeof(*InBuf), OutBuf, sizeof(*OutBuf),
+        FALSE, &evt, &iosb);
+    if (irp == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    IoGetNextIrpStackLocation(irp)->FileObject = FileObj;
+    status = IoCallDriver(DevObj, irp);
+    if (status == STATUS_PENDING) {
+        (VOID)KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
+        status = iosb.Status;
+    }
+    return status;
+}
+
 static BOOLEAN
 SmcReadTempDeciC(
     PFILE_OBJECT FileObj,
@@ -1217,33 +1541,16 @@ SmcReadTempDeciC(
 {
     APPLE_SMCGPIO_DIAG_IN inBuf;
     APPLE_SMCGPIO_DIAG_OUT outBuf;
-    KEVENT evt;
-    IO_STATUS_BLOCK iosb;
-    PIRP irp;
     NTSTATUS status;
     uint32_t bits;
 
     RtlZeroMemory(&inBuf, sizeof(inBuf));
-    RtlZeroMemory(&outBuf, sizeof(outBuf));
     inBuf.Version = APPLE_SMCGPIO_DIAG_VERSION;
     inBuf.Function = APPLE_SMCGPIO_DIAG_READ_KEY;
     RtlCopyMemory(inBuf.Key, Key, 4u);
     inBuf.Size = 4u;
 
-    KeInitializeEvent(&evt, NotificationEvent, FALSE);
-    irp = IoBuildDeviceIoControlRequest(
-        IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW,
-        DevObj, &inBuf, sizeof(inBuf), &outBuf, sizeof(outBuf),
-        FALSE, &evt, &iosb);
-    if (irp == NULL)
-        return FALSE;
-
-    IoGetNextIrpStackLocation(irp)->FileObject = FileObj;
-    status = IoCallDriver(DevObj, irp);
-    if (status == STATUS_PENDING) {
-        (VOID)KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
-        status = iosb.Status;
-    }
+    status = SmcDiagCall(FileObj, DevObj, &inBuf, &outBuf);
     if (!NT_SUCCESS(status) || outBuf.Size < 4u)
         return FALSE;
 
@@ -1272,16 +1579,164 @@ SmcReadPowerMw(
     return TRUE;
 }
 
+typedef struct _APPLE_PEP_SMC_CTX {
+    PFILE_OBJECT FileObj;
+    PDEVICE_OBJECT DevObj;
+} APPLE_PEP_SMC_CTX;
+
+/* Probe whether an SMC temperature key exists as a 4-byte IEEE-754 float on
+ * the running firmware (without discarding powered-off GPU sensors that read
+ * 0 C at idle). Falls back to READ_KEY if GET_KEY_INFO is unsupported. */
+static bool
+SmcKeyExistsCb(const char Key[4], void *Ctx)
+{
+    const APPLE_PEP_SMC_CTX *smc = (const APPLE_PEP_SMC_CTX *)Ctx;
+    APPLE_SMCGPIO_DIAG_IN inBuf;
+    APPLE_SMCGPIO_DIAG_OUT outBuf;
+    NTSTATUS status;
+
+    if (smc == NULL || smc->FileObj == NULL || smc->DevObj == NULL ||
+        InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
+        return false;
+    }
+
+    RtlZeroMemory(&inBuf, sizeof(inBuf));
+    inBuf.Version = APPLE_SMCGPIO_DIAG_VERSION;
+    inBuf.Function = APPLE_SMCGPIO_DIAG_GET_KEY_INFO;
+    RtlCopyMemory(inBuf.Key, Key, 4u);
+
+    status = SmcDiagCall(smc->FileObj, smc->DevObj, &inBuf, &outBuf);
+    if (NT_SUCCESS(status)) {
+        /* Note: AppleSmcGpio populates outBuf.SessionUp before calling
+         * EnsureSession(), so on the first call that brings SMC up it can be 0
+         * while status is STATUS_SUCCESS and KeySize/KeyTypeCode are valid. */
+        return (outBuf.KeySize == 4u &&
+                outBuf.KeyTypeCode[0] == 'f' &&
+                outBuf.KeyTypeCode[1] == 'l' &&
+                outBuf.KeyTypeCode[2] == 't' &&
+                outBuf.KeyTypeCode[3] == ' ' &&
+                (outBuf.KeyFlags == 0u || (outBuf.KeyFlags & 0x80u) != 0u));
+    }
+
+    if (status == STATUS_INVALID_PARAMETER || status == STATUS_NOT_SUPPORTED) {
+        uint32_t bits;
+        uint32_t expRaw;
+
+        RtlZeroMemory(&inBuf, sizeof(inBuf));
+        inBuf.Version = APPLE_SMCGPIO_DIAG_VERSION;
+        inBuf.Function = APPLE_SMCGPIO_DIAG_READ_KEY;
+        RtlCopyMemory(inBuf.Key, Key, 4u);
+        inBuf.Size = 4u;
+        status = SmcDiagCall(smc->FileObj, smc->DevObj, &inBuf, &outBuf);
+        if (!NT_SUCCESS(status) || outBuf.Size < 4u)
+            return false;
+        bits = (uint32_t)outBuf.Data[0] |
+               ((uint32_t)outBuf.Data[1] << 8) |
+               ((uint32_t)outBuf.Data[2] << 16) |
+               ((uint32_t)outBuf.Data[3] << 24);
+        expRaw = (bits >> 23) & 0xFFu;
+        return expRaw != 0xFFu;
+    }
+
+    return false;
+}
+
+static bool
+SmcKeyReadCb(const char Key[4], int32_t *OutDeciC, void *Ctx)
+{
+    const APPLE_PEP_SMC_CTX *smc = (const APPLE_PEP_SMC_CTX *)Ctx;
+
+    if (smc == NULL || smc->FileObj == NULL || smc->DevObj == NULL ||
+        InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
+        return false;
+    }
+    return SmcReadTempDeciC(smc->FileObj, smc->DevObj, Key, OutDeciC) ? true : false;
+}
+
+static VOID
+ThermalTraceProbe(const APPLE_CPUFREQ_THERMAL_SENSOR_SET *Set)
+{
+    UNICODE_STRING name;
+    ULONG v;
+    WCHAR keyNames[256];
+    ULONG pos = 0u;
+    ULONG i;
+
+    if (gLpmKey == NULL || Set == NULL)
+        return;
+
+    v = Set->DieKeyCount;
+    RtlInitUnicodeString(&name, L"ThermalActiveDieKeys");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+
+    v = Set->SkinKeyCount;
+    RtlInitUnicodeString(&name, L"ThermalActiveSkinKeys");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+
+    v = Set->DieKeyMask;
+    RtlInitUnicodeString(&name, L"ThermalDieKeyMask");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+
+    v = Set->SkinKeyMask;
+    RtlInitUnicodeString(&name, L"ThermalSkinKeyMask");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+
+    v = Set->UsedFallbackDieKeys ? 1u : 0u;
+    RtlInitUnicodeString(&name, L"ThermalUsedFallbackKeys");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+
+    for (i = 0u; i < Set->DieKeyCount && pos + 5u < RTL_NUMBER_OF(keyNames); i++) {
+        if (pos > 0u)
+            keyNames[pos++] = L' ';
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->DieKeys[i][0];
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->DieKeys[i][1];
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->DieKeys[i][2];
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->DieKeys[i][3];
+    }
+    for (i = 0u; i < Set->SkinKeyCount && pos + 5u < RTL_NUMBER_OF(keyNames); i++) {
+        if (pos > 0u)
+            keyNames[pos++] = L' ';
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->SkinKeys[i][0];
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->SkinKeys[i][1];
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->SkinKeys[i][2];
+        keyNames[pos++] = (WCHAR)(UCHAR)Set->SkinKeys[i][3];
+    }
+    keyNames[pos] = L'\0';
+    RtlInitUnicodeString(&name, L"ThermalActiveKeyNames");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_SZ, keyNames,
+                        (pos + 1u) * (ULONG)sizeof(WCHAR));
+}
+
+static VOID
+ReclampUnmanagedThermalDomains(VOID)
+{
+    ULONG i;
+
+    for (i = 0u; i < gProfile->DomainCount; i++) {
+        ULONG safeCap = AppleCpuFreqDomainUnmanagedCap(gProfile, i);
+        ULONG prevCap = DomainCapState(i);
+        ULONG curThermal = (ULONG)InterlockedCompareExchange(&gDomains[i].ThermalMaxState, 0, 0);
+
+        if (safeCap >= gDomains[i].MinState && safeCap < curThermal) {
+            InterlockedExchange(&gDomains[i].ThermalMaxState, (LONG)safeCap);
+            ReapplyDomainCap(i, prevCap);
+        }
+    }
+}
+
 static VOID
 ThermalMonitorThread(PVOID Context)
 {
     const APPLE_CPUFREQ_THERMAL_CFG *cfg = &gProfile->Thermal;
+    APPLE_CPUFREQ_THERMAL_SENSOR_SET sensorSet;
     HANDLE smcHandle = NULL;
     PFILE_OBJECT smcFile = NULL;
     PDEVICE_OBJECT smcDev = NULL;
+    BOOLEAN haveValidDie = FALSE;
     LARGE_INTEGER delay;
 
     UNREFERENCED_PARAMETER(Context);
+    RtlZeroMemory(&sensorSet, sizeof(sensorSet));
     AppleCpuFreqThermalInit(&gThermal, gProfile);
 
     /* Wait 10 s after boot before probing SMC (AppleSmcGpio loads in PnP). */
@@ -1319,8 +1774,25 @@ ThermalMonitorThread(PVOID Context)
                     if (NT_SUCCESS(ObReferenceObjectByHandle(
                             smcHandle, 0, *IoFileObjectType, KernelMode,
                             (PVOID *)&smcFile, NULL))) {
+                        APPLE_PEP_SMC_CTX smcCtx;
                         smcDev = IoGetRelatedDeviceObject(smcFile);
-                        InterlockedExchange(&gSmcConnected, 1);
+                        smcCtx.FileObj = smcFile;
+                        smcCtx.DevObj = smcDev;
+                        haveValidDie = FALSE;
+                        if (AppleCpuFreqThermalProbeKeys(gProfile, SmcKeyExistsCb,
+                                                         &smcCtx, &sensorSet)) {
+                            ThermalTraceProbe(&sensorSet);
+                            InterlockedExchange(&gSmcConnected, 1);
+                        } else {
+                            ThermalTraceProbe(&sensorSet);
+                            ObDereferenceObject(smcFile);
+                            ZwClose(smcHandle);
+                            smcFile = NULL;
+                            smcDev = NULL;
+                            smcHandle = NULL;
+                            InterlockedExchange(&gSmcConnected, 0);
+                            ReclampUnmanagedThermalDomains();
+                        }
                     } else {
                         ZwClose(smcHandle);
                         smcHandle = NULL;
@@ -1332,55 +1804,72 @@ ThermalMonitorThread(PVOID Context)
         }
 
         if (smcHandle != NULL && smcFile != NULL && smcDev != NULL) {
-            int32_t maxDie = 0;
-            int32_t maxSkin = 0;
-            int32_t val = 0;
-            ULONG okCount = 0;
+            APPLE_PEP_SMC_CTX smcCtx;
+            APPLE_CPUFREQ_THERMAL_SAMPLE sample;
+            BOOLEAN pollOk;
             ULONG i;
 
-            for (i = 0; i < cfg->DieSmcKeyCount; i++) {
-                if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
-                    break;
-                if (SmcReadTempDeciC(smcFile, smcDev, cfg->DieSmcKeys[i], &val)) {
-                    if (val > maxDie)
-                        maxDie = val;
-                    okCount++;
-                }
-            }
-            for (i = 0; i < cfg->SkinSmcKeyCount; i++) {
-                if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0)
-                    break;
-                if (SmcReadTempDeciC(smcFile, smcDev, cfg->SkinSmcKeys[i], &val)) {
-                    if (val > maxSkin)
-                        maxSkin = val;
-                    okCount++;
-                }
-            }
+            smcCtx.FileObj = smcFile;
+            smcCtx.DevObj = smcDev;
+            pollOk = AppleCpuFreqThermalPollSensors(&sensorSet, SmcKeyReadCb,
+                                                    &smcCtx, &sample) ? TRUE : FALSE;
 
             if (InterlockedCompareExchange(&gSystemSuspended, 0, 0) != 0) {
                 continue;
             }
 
-            if (okCount == 0u) {
+            if (sample.ShouldReconnect) {
                 ObDereferenceObject(smcFile);
                 ZwClose(smcHandle);
                 smcFile = NULL;
                 smcDev = NULL;
                 smcHandle = NULL;
+                haveValidDie = FALSE;
                 InterlockedExchange(&gSmcConnected, 0);
-            } else {
-                BOOLEAN changed = AppleCpuFreqThermalUpdate(&gThermal, maxDie, maxSkin) ? TRUE : FALSE;
+                /* Immediately re-clamp thermal-gated turbo (e.g. T8103 P13..P15 -> P12)
+                 * whenever live SMC telemetry drops out. */
+                ReclampUnmanagedThermalDomains();
+            } else if (pollOk) {
+                int32_t effDie = (sample.DieValidCount > 0u)
+                                     ? sample.MaxDieDeciC
+                                     : gThermal.LastDieDeciC;
+                int32_t effSkin = (sample.SkinValidCount > 0u)
+                                      ? sample.MaxSkinDeciC
+                                      : gThermal.LastSkinDeciC;
+                BOOLEAN changed = FALSE;
+
+                if (sample.DieValidCount > 0u) {
+                    haveValidDie = TRUE;
+                    InterlockedExchange(&gDieDeciC, sample.MaxDieDeciC);
+                }
+                if (sample.SkinValidCount > 0u) {
+                    InterlockedExchange(&gSkinDeciC, sample.MaxSkinDeciC);
+                } else if (!cfg->UseSkinTemp) {
+                    InterlockedExchange(&gSkinDeciC, 0);
+                }
+
+                /* Never feed a missing die channel (0 C) into AppleCpuFreqThermalUpdate;
+                 * carry forward LastDieDeciC so a transient die miss cannot clear a clamp. */
+                if (sample.DieValidCount > 0u ||
+                    (cfg->UseSkinTemp && sample.SkinValidCount > 0u)) {
+                    changed = AppleCpuFreqThermalUpdate(&gThermal, effDie, effSkin)
+                                  ? TRUE : FALSE;
+                }
                 InterlockedIncrement(&gSmcPolls);
-                InterlockedExchange(&gDieDeciC, maxDie);
-                InterlockedExchange(&gSkinDeciC, cfg->UseSkinTemp ? maxSkin : 0);
                 InterlockedExchange(&gThermalLevel, (LONG)gThermal.Level);
                 if (changed && gThermal.Level > AppleCpuFreqThermalNormal)
                     InterlockedIncrement(&gThermalThrottleEvents);
 
                 for (i = 0; i < gProfile->DomainCount; i++) {
                     ULONG prevCap = DomainCapState(i);
+                    ULONG nextThermalMax = gThermal.MaxState[i];
+                    if (!haveValidDie) {
+                        ULONG safeCap = AppleCpuFreqDomainUnmanagedCap(gProfile, i);
+                        if (safeCap >= gDomains[i].MinState && safeCap < nextThermalMax)
+                            nextThermalMax = safeCap;
+                    }
                     InterlockedExchange(&gDomains[i].ThermalMaxState,
-                                        (LONG)gThermal.MaxState[i]);
+                                        (LONG)nextThermalMax);
                     ReapplyDomainCap(i, prevCap);
                 }
 
@@ -1523,6 +2012,10 @@ UnmapDomains(VOID)
     ULONG i;
 
     for (i = 0; i < APPLE_CPUFREQ_CORE_MAX_DOMAINS; i++) {
+        if (gDomains[i].DvfsTimer != NULL) {
+            (VOID)ExDeleteTimer(gDomains[i].DvfsTimer, TRUE, TRUE, NULL);
+            gDomains[i].DvfsTimer = NULL;
+        }
         if (gDomains[i].Base != NULL) {
             MmUnmapIoSpace((PVOID)gDomains[i].Base, APPLE_CPUFREQ_PAGE_SIZE);
             gDomains[i].Base = NULL;
@@ -1605,6 +2098,333 @@ EnergySaverCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID C
     return STATUS_SUCCESS;
 }
 
+/*
+ * The SoC sleep gate (include/AppleSocSleepGate.h). Published only when Aura has the standby epoch
+ * (failure mode 9). The PEP never unloads, so the gate's address stays valid for the drivers.
+ */
+static APPLE_SOC_SLEEP_GATE gSocGate;
+static PCALLBACK_OBJECT gSocGateCallback = NULL;
+static PVOID gSocGateRegistration = NULL;
+static BOOLEAN gSocGatePublished = FALSE;
+static uint64_t gSocGateAdtPresent = 0;
+
+/* Gate failure modes 25 to 29: the LOOK notice and what woke the SoC. */
+#define SOC_GATE_LOOK_HZ     4u
+#define SOC_GATE_WAKE_LOG    16u
+typedef struct _SOC_GATE_WAKE_ENTRY {
+    ULONG64 Counter; /* the generic timer when the PEP heard of it */
+    ULONG64 Record;  /* Aura's word (APPLE_SOC_SLEEP_WAKE_*) */
+    ULONG64 Raw;     /* the SMC's own */
+} SOC_GATE_WAKE_ENTRY;
+static APPLE_SOC_GATE_LOOK gSocGateLook;
+static KDPC gSocGateLookDpc;
+static SOC_GATE_WAKE_ENTRY gSocGateWakeLog[SOC_GATE_WAKE_LOG];
+/* Diagnostics of the votes, for the epoch that ends: every role that voted, and the fewest missing. */
+static volatile LONG64 gSocGateDownEver = 0;
+static volatile LONG64 gSocGateFewestMissing = 0;
+/* Per role, of the epoch's looks: how many found it missing, and how many found nothing else missing. */
+static volatile LONG gSocGateMissing[2][APPLE_SOC_ROLE_COUNT];
+
+static uint64_t
+SocGateHvc(void *Context, uint64_t Op)
+{
+    UNREFERENCED_PARAMETER(Context);
+    return (uint64_t)AuraStandbyCtl((ULONGLONG)Op);
+}
+
+static ULONG
+SocGateBits(ULONG64 Value)
+{
+    ULONG n = 0;
+
+    for (; Value != 0; Value &= Value - 1)
+        n++;
+    return n;
+}
+
+static void
+SocGateEvaluate(APPLE_SOC_SLEEP_GATE *Gate)
+{
+    AppleSocSleepGateEvaluateWith(Gate, SocGateHvc, NULL);
+    if (Gate->EpochActive) {
+        LONG64 down = (LONG64)APPLE_SOC_GATE_LOAD64(&Gate->Down);
+        LONG64 missing = (LONG64)(Gate->Required & ~(uint64_t)down);
+        LONG64 best = ReadNoFence64(&gSocGateFewestMissing);
+
+        InterlockedOr64(&gSocGateDownEver, down);
+        while (SocGateBits((ULONG64)missing) < SocGateBits((ULONG64)best)) {
+            LONG64 seen = InterlockedCompareExchange64(&gSocGateFewestMissing, missing, best);
+
+            if (seen == best)
+                break;
+            best = seen;
+        }
+    }
+}
+
+static void
+SocGateRevoke(APPLE_SOC_SLEEP_GATE *Gate)
+{
+    AppleSocSleepGateRevokeWith(Gate, SocGateHvc, NULL);
+}
+
+static uint64_t
+SocGateGeneration(APPLE_SOC_SLEEP_GATE *Gate)
+{
+    return AppleSocSleepGateGenerationWith(Gate, SocGateHvc, NULL);
+}
+
+/* Gate failure mode 22: the SMC owner's buffer, passed through; Aura checks it. Any IRQL. */
+static uint64_t
+SocGateSmcBuffer(APPLE_SOC_SLEEP_GATE *Gate, uint64_t Pa)
+{
+    UNREFERENCED_PARAMETER(Gate);
+    return (uint64_t)AuraStandbyCtl2(HV_STANDBY_CTL_SOC_SMC_BUFFER, (ULONGLONG)Pa);
+}
+
+/* Gate failure mode 23: the MTP's AP power notice, passed through. Any IRQL. */
+static uint64_t
+SocGateMtpApPower(APPLE_SOC_SLEEP_GATE *Gate, uint64_t Want)
+{
+    UNREFERENCED_PARAMETER(Gate);
+    return (uint64_t)AuraStandbyCtl2(HV_STANDBY_CTL_SOC_MTP_AP_POWER, (ULONGLONG)Want);
+}
+
+static uint64_t
+SocGateWakeHvc(void *Context, uint64_t *Raw)
+{
+    ULONGLONG raw;
+    ULONGLONG record = AuraStandbyCtlWake(&raw);
+
+    UNREFERENCED_PARAMETER(Context);
+    *Raw = raw;
+    return record;
+}
+
+static VOID
+SocGateCountMissing(VOID)
+{
+    const ULONG64 missing =
+        gSocGate.Required & ~(ULONG64)APPLE_SOC_GATE_LOAD64(&gSocGate.Down);
+    ULONG r;
+
+    if (!gSocGate.EpochActive)
+        return;
+    for (r = 0; r < APPLE_SOC_ROLE_COUNT; r++) {
+        if ((missing & APPLE_SOC_ROLE_BIT(r)) == 0)
+            continue;
+        InterlockedIncrementNoFence(&gSocGateMissing[0][r]);
+        if (missing == APPLE_SOC_ROLE_BIT(r))
+            InterlockedIncrementNoFence(&gSocGateMissing[1][r]);
+    }
+}
+
+/* Gate failure mode 28: the record first, then the notice. At or below DISPATCH_LEVEL, any CPU. */
+static VOID
+SocGateLookNow(VOID)
+{
+    uint64_t raw;
+
+    SocGateCountMissing();
+    if (AppleSocSleepGateLookRun(&gSocGate, &gSocGateLook, SocGateHvc, SocGateWakeHvc, NULL,
+                                 &raw)) {
+        SOC_GATE_WAKE_ENTRY *e =
+            &gSocGateWakeLog[(gSocGateLook.Sleeps - 1u) % SOC_GATE_WAKE_LOG];
+
+        e->Counter = ReadGenericTimerCount();
+        e->Record = gSocGate.WakeRecord;
+        e->Raw = raw;
+    }
+    ExNotifyCallback(gSocGateCallback, APPLE_SOC_SLEEP_GATE_LOOK, &gSocGate);
+}
+
+static KDEFERRED_ROUTINE SocGateLookDpc;
+static VOID
+SocGateLookDpc(PKDPC Dpc, PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Argument1);
+    UNREFERENCED_PARAMETER(Argument2);
+    SocGateLookNow();
+}
+
+/*
+ * Every CPU, as it leaves idle, interrupts masked. The DPC runs here before this CPU idles again,
+ * so no SoC sleep comes in between (28).
+ */
+static VOID
+SocGateIdleExit(VOID)
+{
+    if (!gSocGatePublished || !gSocGate.EpochActive)
+        return;
+    if (AppleSocSleepGateLookDue(&gSocGate, &gSocGateLook, ReadGenericTimerCount(), SocGateHvc,
+                                 NULL))
+        (VOID)KeInsertQueueDpc(&gSocGateLookDpc, NULL, NULL);
+}
+
+static int
+SocGateAdtCallback(const char *const *Path, const uint32_t *PathLen, uint32_t Depth,
+                   const char *PropName, const uint8_t *PropVal, uint32_t PropSize,
+                   uint32_t PropRawSize, void *UserCtx)
+{
+    static const char *const names[APPLE_SOC_ROLE_COUNT] = APPLE_SOC_ROLE_ADT_NAMES;
+    uint64_t *present = (uint64_t *)UserCtx;
+    ULONG r;
+
+    UNREFERENCED_PARAMETER(PropName);
+    UNREFERENCED_PARAMETER(PropVal);
+    UNREFERENCED_PARAMETER(PropSize);
+    UNREFERENCED_PARAMETER(PropRawSize);
+    if (Depth != 2u || !AppleAdtStrEq(Path[1], PathLen[1], "arm-io"))
+        return 1;
+    for (r = 0; r < APPLE_SOC_ROLE_COUNT; r++) {
+        if (AppleAdtStrEq(Path[2], PathLen[2], names[r]))
+            *present |= APPLE_SOC_ROLE_BIT(r);
+    }
+    return 1;
+}
+
+/* Failure mode 3: the roles whose /arm-io node the live ADT has; 0 if it cannot be read. */
+static uint64_t
+SocGateAdtPresent(VOID)
+{
+    PHYSICAL_ADDRESS pa;
+    const uint8_t *adt;
+    uint32_t bytes;
+    uint64_t present = 0;
+#if defined(_M_ARM64)
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+#else
+    uint64_t adtPa = APPLE_ADT_AURA_EL2_PA;
+#endif
+
+    if (gProfile == NULL)
+        return 0;
+    bytes = AppleAdtMapBytesForChip(gProfile->ChipId);
+    pa.QuadPart = (LONGLONG)adtPa;
+    adt = (const uint8_t *)MmMapIoSpaceEx(pa, bytes, PAGE_READONLY);
+    if (adt == NULL)
+        return 0;
+    (VOID)AppleAdtWalkProps(adt, bytes, SocGateAdtCallback, &present);
+    MmUnmapIoSpace((PVOID)adt, bytes);
+    return present;
+}
+
+/* Any IRQL a driver notifies at; only fills in the gate's address. */
+static VOID
+SocGateCallback(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    UNREFERENCED_PARAMETER(Context);
+    if (Argument1 == APPLE_SOC_SLEEP_GATE_HELLO && Argument2 != NULL && gSocGatePublished)
+        *(APPLE_SOC_SLEEP_GATE **)Argument2 = &gSocGate;
+}
+
+/* PASSIVE_LEVEL, once, after Aura answered the standby capability. */
+static VOID
+SocGatePublish(VOID)
+{
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name;
+
+    gSocGateAdtPresent = SocGateAdtPresent();
+    AppleSocSleepGateInit(&gSocGate, gSocGateAdtPresent);
+    gSocGate.Evaluate = SocGateEvaluate;
+    gSocGate.Revoke = SocGateRevoke;
+    gSocGate.Generation = SocGateGeneration;
+    gSocGate.SmcBuffer = SocGateSmcBuffer;
+    gSocGate.MtpApPower = SocGateMtpApPower;
+    (VOID)SocGateGeneration(&gSocGate);
+    gSocGateLook.Interval = ReadGenericTimerFrequency() / SOC_GATE_LOOK_HZ;
+    KeInitializeDpc(&gSocGateLookDpc, SocGateLookDpc, NULL);
+
+    RtlInitUnicodeString(&name, APPLE_SOC_SLEEP_GATE_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&gSocGateCallback, &oa, TRUE, TRUE)))
+        return;
+    gSocGateRegistration = ExRegisterCallback(gSocGateCallback, SocGateCallback, NULL);
+    if (gSocGateRegistration == NULL)
+        return;
+    gSocGatePublished = TRUE;
+    ExNotifyCallback(gSocGateCallback, APPLE_SOC_SLEEP_GATE_ANNOUNCE, &gSocGate);
+}
+
+/* Failure mode 4: Aura accepted ENTER. PASSIVE_LEVEL. */
+static VOID
+SocGateEpochStart(VOID)
+{
+    if (!gSocGatePublished)
+        return;
+    InterlockedExchange64(&gSocGateDownEver, 0);
+    InterlockedExchange64(&gSocGateFewestMissing, (LONG64)gSocGate.Required);
+    RtlZeroMemory((PVOID)gSocGateMissing, sizeof(gSocGateMissing));
+    AppleSocSleepGateLookStart(&gSocGate, &gSocGateLook, ReadGenericTimerCount(), SocGateHvc,
+                               NULL);
+    AppleSocSleepGateEpochEnter(&gSocGate, SocGateHvc, NULL);
+    ExNotifyCallback(gSocGateCallback, APPLE_SOC_SLEEP_GATE_QUERY, &gSocGate);
+    gSocGate.Evaluate(&gSocGate);
+}
+
+/* Failure mode 11: after Aura's EXIT. */
+static VOID
+SocGateEpochEnd(VOID)
+{
+    if (!gSocGatePublished)
+        return;
+    AppleSocSleepGateEpochExit(&gSocGate);
+    SocGateLookNow(); /* 26: whoever rests on LOOK goes back to its own timer */
+}
+
+static VOID
+SocGateTraceValue(PCWSTR Name, ULONG Value)
+{
+    UNICODE_STRING name;
+
+    RtlInitUnicodeString(&name, Name);
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &Value, sizeof(Value));
+}
+
+static VOID
+SocGateTraceBinary(PCWSTR Name, const VOID *Value, ULONG Size)
+{
+    UNICODE_STRING name;
+
+    RtlInitUnicodeString(&name, Name);
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_BINARY, (PVOID)Value, Size);
+}
+
+/* Failure mode 12: the counters go out here, at PASSIVE_LEVEL, never from Evaluate. */
+static VOID
+SocGateTrace(VOID)
+{
+    if (gLpmKey == NULL)
+        return;
+    SocGateTraceValue(L"SocGatePublished", gSocGatePublished ? 1u : 0u);
+    SocGateTraceValue(L"SocGateAdtRoles", (ULONG)gSocGateAdtPresent);
+    if (!gSocGatePublished)
+        return;
+    SocGateTraceValue(L"SocGateRequired", (ULONG)gSocGate.Required);
+    SocGateTraceValue(L"SocGateDown", (ULONG)APPLE_SOC_GATE_LOAD64(&gSocGate.Down));
+    SocGateTraceValue(L"SocGateEpoch", gSocGate.EpochActive);
+    SocGateTraceValue(L"SocGateGenerationValid", gSocGate.GenerationValid);
+    SocGateTraceValue(L"SocGateSent", gSocGate.Sent);
+    SocGateTraceValue(L"SocGateAllows", gSocGate.Allows);
+    SocGateTraceValue(L"SocGateRefusals", gSocGate.Refusals);
+    SocGateTraceValue(L"SocGateRevokes", gSocGate.Revokes);
+    SocGateTraceValue(L"SocGateDriverRevokes", gSocGate.DriverRevokes);
+    SocGateTraceValue(L"SocGateRechecks", gSocGate.Rechecks);
+    SocGateTraceValue(L"SocGateLastAllowRet", (ULONG)gSocGate.LastAllowRet);
+    SocGateTraceValue(L"SocGateDownEver", (ULONG)ReadNoFence64(&gSocGateDownEver));
+    SocGateTraceValue(L"SocGateFewestMissing", (ULONG)ReadNoFence64(&gSocGateFewestMissing));
+    SocGateTraceValue(L"SocGateLooks", gSocGateLook.Looks);
+    SocGateTraceValue(L"SocGateSleeps", gSocGateLook.Sleeps);
+    SocGateTraceBinary(L"SocGateMissing", (const VOID *)gSocGateMissing, sizeof(gSocGateMissing));
+    if (gSocGateLook.Sleeps != 0)
+        SocGateTraceBinary(L"SocGateWakeLog", gSocGateWakeLog, sizeof(gSocGateWakeLog));
+}
+
 static VOID
 StandbyTrace(BOOLEAN Force)
 {
@@ -1663,7 +2483,13 @@ StandbyTrace(BOOLEAN Force)
         v = (ULONG)(q >> 32);
         RtlInitUnicodeString(&name, L"StandbyHvEntries");
         (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+        q = AuraStandbyCtl(HV_STANDBY_CTL_SOC_DETAIL);
+        if ((q >> 63) != 0) {
+            RtlInitUnicodeString(&name, L"StandbySocDetail");
+            (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_QWORD, &q, sizeof(q));
+        }
     }
+    SocGateTrace();
 }
 
 /* PASSIVE_LEVEL; called once at registration with the current state, then on every change. */
@@ -1694,8 +2520,10 @@ RegisterStandbyWake(PDEVICE_OBJECT DevObj, ULONGLONG Caps)
     /* Clear any stale standby/sleep epoch left by a previous instance before subscribing. */
     if (gAuraHasSocSleep)
         (VOID)AuraSleepCtl(HV_AURASLP_RESUME);
-    else if (gStandbyWakeSupported)
+    if (gStandbyWakeSupported) {
         (VOID)AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
+        SocGatePublish();
+    }
     /* Subscribe unconditionally so Display Off always pauses SMC polling and clamps OPP. */
     (VOID)PoRegisterPowerSettingCallback(DevObj, &kConsoleDisplayState,
                                          ConsoleDisplayCallback, NULL, &gDisplayStateHandle);
@@ -1761,15 +2589,28 @@ PowerStateCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
         return;
 
     if ((ULONG_PTR)Argument2 == 0) {
-        /* Entering Sx (S4 hibernate / Fast Startup): pause SMC thermal polling
-         * and disarm any prepared AuraSleep/Standby epoch before devices leave D0. */
+        /* Entering Sx (S4 hibernate / Fast Startup): pause SMC thermal polling,
+         * cancel any pending async DVFS timers, and disarm AuraSleep/Standby
+         * before devices leave D0. */
         InterlockedExchange(&gSystemSuspended, 1);
+        for (ULONG i = 0; gProfile != NULL && i < gProfile->DomainCount; i++) {
+            APPLE_PEP_DOMAIN *dom = &gDomains[i];
+            KIRQL domIrql;
+
+            KeAcquireSpinLock(&dom->Lock, &domIrql);
+            dom->DvfsPhase = ApplePepDvfsIdle;
+            dom->HasPendingTarget = FALSE;
+            dom->BusyPolls = 0u;
+            CancelDomainDvfsTimerLocked(dom);
+            KeReleaseSpinLock(&dom->Lock, domIrql);
+        }
         (VOID)UpdateStandbyEpoch(TRUE, FALSE, TRUE, FALSE);
         return;
     }
 
     /* Resuming to S0: cold Aura EL2 has no prepared sleep epoch. Reset cached
-     * sleep state, restore cluster P-states, and resume thermal polling. */
+     * sleep state and stale pre-hibernate DVFS state, restore cluster P-states,
+     * and resume thermal polling. */
     KeAcquireSpinLock(&gSleepLock, &oldIrql);
     gSleep.DisplayOff = false;
     gSleep.LowPowerEpoch = false;
@@ -1787,11 +2628,27 @@ PowerStateCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
         (VOID)AuraSleepCtl(HV_AURASLP_RESUME);
     else if (gStandbyWakeSupported)
         (VOID)AuraStandbyCtl(HV_STANDBY_CTL_EXIT);
+    /* Gate failure mode 20. The new boot's generation first: the image slept, the SoC did not. */
+    if (gSocGatePublished) {
+        AppleSocSleepGateLookStart(&gSocGate, &gSocGateLook, ReadGenericTimerCount(), SocGateHvc,
+                                   NULL);
+        SocGateEpochEnd();
+    }
 
-    for (ULONG i = 0; i < gProfile->DomainCount; i++)
+    for (ULONG i = 0; i < gProfile->DomainCount; i++) {
+        APPLE_PEP_DOMAIN *dom = &gDomains[i];
+        KIRQL domIrql;
+
+        KeAcquireSpinLock(&dom->Lock, &domIrql);
+        dom->DvfsPhase = ApplePepDvfsIdle;
+        dom->HasPendingTarget = FALSE;
+        dom->BusyPolls = 0u;
+        CancelDomainDvfsTimerLocked(dom);
+        KeReleaseSpinLock(&dom->Lock, domIrql);
         (VOID)ReadDomainCurrentState(i);
-    RestoreAllDomainsOpp();
+    }
     InterlockedExchange(&gSystemSuspended, 0);
+    RestoreAllDomainsOpp();
     (VOID)KeSetEvent(&gThermalWakeEvent, IO_NO_INCREMENT, FALSE);
 }
 
@@ -1860,51 +2717,70 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
 
     /* Map and validate all cluster DVFS pages before registering PEP. */
-    for (i = 0; i < gProfile->DomainCount; i++) {
-        const APPLE_CPUFREQ_DOMAIN_DESC *desc = &gProfile->Domains[i];
-        ULONG timeoutUs = AppleCpuFreqTransitionTimeoutUs(gProfile);
-        PHYSICAL_ADDRESS pa;
-        ULONGLONG reg;
-        uint32_t state = 0;
-        ULONG spin;
+    {
+        ULONG64 timerFreq = ReadGenericTimerFrequency();
 
-        KeInitializeSpinLock(&gDomains[i].Lock);
-        gDomains[i].MinState = desc->MinState;
-        gDomains[i].MaxState = desc->MaxState;
-        gDomains[i].ThermalMaxState = (LONG)desc->MaxState;
-        gDomains[i].LpmMaxState = desc->MaxState;
-        gDomains[i].PowerCapState = (LONG)desc->MaxState;
-        gDomains[i].Members =
-            (gResolvedProfile.LiveDomainMembers[i] > 0u)
-                ? gResolvedProfile.LiveDomainMembers[i]
-                : desc->Members;
-        gDomains[i].Faulted = 0;
-        gDomains[i].LastStatus = STATUS_SUCCESS;
+        for (i = 0; i < gProfile->DomainCount; i++) {
+            const APPLE_CPUFREQ_DOMAIN_DESC *desc = &gProfile->Domains[i];
+            ULONG timeoutUs = AppleCpuFreqTransitionTimeoutUs(gProfile);
+            PHYSICAL_ADDRESS pa;
+            ULONGLONG reg;
+            uint32_t state = 0;
+            ULONG spin;
 
-        pa.QuadPart = (LONGLONG)desc->BasePa;
-        gDomains[i].Base = (volatile PUCHAR)MmMapIoSpaceEx(
-            pa, APPLE_CPUFREQ_PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-        if (gDomains[i].Base == NULL) {
-            UnmapDomains();
-            return EntryTraceDone(2u, STATUS_INSUFFICIENT_RESOURCES);
-        }
-        reg = ReadClusterPState(&gDomains[i]);
-        for (spin = 0;
-             (reg & APPLE_CPUFREQ_PSTATE_BUSY_BIT) != 0ULL && spin < timeoutUs;
-             spin++) {
-            KeStallExecutionProcessor(1);
+            KeInitializeSpinLock(&gDomains[i].Lock);
+            gDomains[i].DomainIndex = i;
+            gDomains[i].MinState = desc->MinState;
+            gDomains[i].MaxState = desc->MaxState;
+            gDomains[i].ThermalMaxState = (LONG)AppleCpuFreqDomainUnmanagedCap(gProfile, i);
+            gDomains[i].LpmMaxState = desc->MaxState;
+            gDomains[i].PowerCapState = (LONG)desc->MaxState;
+            gDomains[i].Members =
+                (gResolvedProfile.LiveDomainMembers[i] > 0u)
+                    ? gResolvedProfile.LiveDomainMembers[i]
+                    : desc->Members;
+            gDomains[i].Faulted = 0;
+            gDomains[i].LastStatus = STATUS_SUCCESS;
+            gDomains[i].DvfsPhase = ApplePepDvfsIdle;
+            gDomains[i].HasPendingTarget = FALSE;
+            gDomains[i].TimerArmed = FALSE;
+            gDomains[i].BusyPolls = 0u;
+            gDomains[i].BusyTimeoutTicks =
+                (timerFreq != 0ULL)
+                    ? ((timerFreq * (ULONG64)timeoutUs + 999999ULL) / 1000000ULL)
+                    : 0ULL;
+            KeInitializeTimerEx(&gDomains[i].FallbackTimer, NotificationTimer);
+            KeInitializeDpc(&gDomains[i].FallbackDpc, DomainDvfsFallbackDpc,
+                            &gDomains[i]);
+            gDomains[i].DvfsTimer = ExAllocateTimer(
+                DomainDvfsTimerCallback, &gDomains[i], EX_TIMER_HIGH_RESOLUTION);
+
+            pa.QuadPart = (LONGLONG)desc->BasePa;
+            gDomains[i].Base = (volatile PUCHAR)MmMapIoSpaceEx(
+                pa, APPLE_CPUFREQ_PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+            if (gDomains[i].Base == NULL) {
+                UnmapDomains();
+                return EntryTraceDone(2u, STATUS_INSUFFICIENT_RESOURCES);
+            }
             reg = ReadClusterPState(&gDomains[i]);
+            for (spin = 0;
+                 (reg & APPLE_CPUFREQ_PSTATE_BUSY_BIT) != 0ULL && spin < timeoutUs;
+                 spin++) {
+                KeStallExecutionProcessor(1);
+                reg = ReadClusterPState(&gDomains[i]);
+            }
+            if ((reg & APPLE_CPUFREQ_PSTATE_BUSY_BIT) != 0 ||
+                !AppleCpuFreqDecodePState(reg, &state) ||
+                state < 1u || state > gDomains[i].MaxState) {
+                UnmapDomains();
+                return EntryTraceDone(3u, STATUS_DEVICE_DATA_ERROR);
+            }
+            if (state < gDomains[i].MinState)
+                state = gDomains[i].MinState;
+            gDomains[i].CurrentState = (LONG)state;
+            gDomains[i].LastDesiredState = state;
+            gDomains[i].TargetState = state;
         }
-        if ((reg & APPLE_CPUFREQ_PSTATE_BUSY_BIT) != 0 ||
-            !AppleCpuFreqDecodePState(reg, &state) ||
-            state < 1u || state > gDomains[i].MaxState) {
-            UnmapDomains();
-            return EntryTraceDone(3u, STATUS_DEVICE_DATA_ERROR);
-        }
-        if (state < gDomains[i].MinState)
-            state = gDomains[i].MinState;
-        gDomains[i].CurrentState = (LONG)state;
-        gDomains[i].LastDesiredState = state;
     }
 
     RtlInitUnicodeString(&devName, L"\\Device\\AuroraCpuFreq");
@@ -1977,15 +2853,12 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     RegisterStandbyWake(devObj, auraCaps);
     RegisterPowerStateCallback();
 
-    /* Best-effort passive SMC thermal monitor thread. */
-    if (gProfile->Thermal.DieSmcKeyCount > 0u ||
-        gProfile->Thermal.SkinSmcKeyCount > 0u) {
-        InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-        if (NT_SUCCESS(PsCreateSystemThread(
-                &threadHandle, THREAD_ALL_ACCESS, &oa, NULL, NULL,
-                ThermalMonitorThread, NULL))) {
-            ZwClose(threadHandle);
-        }
+    /* Passive SMC thermal monitor thread (probes SoC keys + universal fallback). */
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(PsCreateSystemThread(
+            &threadHandle, THREAD_ALL_ACCESS, &oa, NULL, NULL,
+            ThermalMonitorThread, NULL))) {
+        ZwClose(threadHandle);
     }
 
     DriverObject->DriverUnload = NULL;
