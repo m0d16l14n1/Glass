@@ -3477,7 +3477,10 @@ Provider    = %ProviderString%
 ; stop the 192 MiB allocate/trim thrash loop.
 ; 0.1.986.0: grow the TVB in 16 MiB MDL-safe steps and track BufferInitPending
 ; until a submission carrying an InitBuffer is published.
-DriverVer   = 12/26/2026,0.1.986.0
+; 0.1.987.0: clean and invalidate MmCached shadow slabs to PoC via explicit
+; dc civac on zero, lease, commit, readback, and MemoryCdd paths while keeping
+; clean-only dc cvac on the hot CPU->GPU shadow copy-in path.
+DriverVer   = 12/26/2026,0.1.987.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
